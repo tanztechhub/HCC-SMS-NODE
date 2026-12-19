@@ -30,7 +30,9 @@ const AlumniProfileSchema = new mongoose.Schema({
   visibility: {
     listed: { type: Boolean, default: true },
     showEmployment: { type: Boolean, default: true },
-    showLocation: { type: Boolean, default: true }
+    showLocation: { type: Boolean, default: true },
+    // Opt-in: email and phone appear on the public profile only when the alumnus enables this.
+    showContact: { type: Boolean, default: false }
   },
   account: {
     passwordHash: String,

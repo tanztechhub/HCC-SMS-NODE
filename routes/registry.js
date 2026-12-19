@@ -129,7 +129,8 @@ const applyContactAndCareer = (profile, body) => {
     profile.visibility = {
       listed: body.visibility.listed !== false,
       showEmployment: body.visibility.showEmployment !== false,
-      showLocation: body.visibility.showLocation !== false
+      showLocation: body.visibility.showLocation !== false,
+      showContact: body.visibility.showContact === true
     };
   }
 };
@@ -221,7 +222,7 @@ router.get('/profiles/:profileNumber', searchLimit, asyncHandler(async (req, res
   const profile = await AlumniProfile.findOne({ profileNumber: String(req.params.profileNumber).toUpperCase(), 'visibility.listed': { $ne: false } }).lean();
   const credentials = profile ? await Credential.find({ profile: profile._id, status: 'verified' }).sort({ completedOn: -1 }).lean() : [];
   if (!profile || credentials.length === 0) return fail(res, 404, 'This alumni profile is not available.');
-  res.json({ success: true, data: publicProfile(profile, credentials), mode: getRegistryMode() });
+  res.json({ success: true, data: publicProfile(profile, credentials, { withContact: true }), mode: getRegistryMode() });
 }));
 
 router.get('/verify/:credentialId', verifyLimit, asyncHandler(async (req, res) => {

@@ -98,7 +98,8 @@ const seedDemoRegistry = async ({ AlumniProfile, Credential }) => {
       about: index % 3 === 0 ? `${job.jobTitle} passionate about pairing East African cuisine with wines from around the world.` : undefined,
       location: { ...place, country: 'Kenya' },
       employment: { ...job, startedOn: new Date(2022 + Math.floor(random() * 4), Math.floor(random() * 12), 1), updatedAt: now },
-      visibility: { listed: !hidden, showEmployment: index % 9 !== 4, showLocation: index % 10 !== 7 },
+      // Every fourth alumnus has opted in to sharing contact details on their profile.
+      visibility: { listed: !hidden, showEmployment: index % 9 !== 4, showLocation: index % 10 !== 7, showContact: index % 4 === 0 },
       // Every third demo alumnus has already claimed their account (password: DEMO_PASSWORD).
       account: index % 3 === 0 ? { passwordHash: demoPasswordHash, claimedAt: now } : undefined,
       isDemo: true

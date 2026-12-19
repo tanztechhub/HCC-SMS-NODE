@@ -24,7 +24,9 @@ screen provides the ready-made snippet.
 - `Credential`: one per qualification, with exams (name, date, result). Only
   `verified` credentials appear publicly. `pending` and `revoked` still resolve
   on the verify page with that status, and revoked ones show the reason.
-- Email, phone and national ID are never returned by public endpoints.
+- National ID is never public. Email and phone are hidden by default. They appear on the
+  public profile page (never in search results) only when the alumnus turns on
+  `visibility.showContact`.
 - Alumni can hide themselves from search; their credentials still verify by ID.
   Hiding location also removes them from location searches.
 

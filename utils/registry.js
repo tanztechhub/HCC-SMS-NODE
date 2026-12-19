@@ -54,8 +54,13 @@ const publicCredential = (credential) => ({
   verifyUrl: `${publicSiteUrl()}/verify/${credential.credentialId}`
 });
 
-const publicProfile = (profile, credentials = []) => ({
+// Contact details are included only on the full profile page (withContact) and only
+// when the alumnus has opted in; search results never carry them.
+const publicProfile = (profile, credentials = [], { withContact = false } = {}) => ({
   profileNumber: profile.profileNumber,
+  contact: withContact && profile.visibility?.showContact === true
+    ? { email: profile.email || null, phoneNumber: profile.phoneNumber || null }
+    : null,
   firstName: profile.firstName,
   lastName: profile.lastName,
   about: profile.about,
@@ -74,7 +79,7 @@ const publicProfile = (profile, credentials = []) => ({
 
 // What a signed-in alumnus sees about themselves (no password or claim fields).
 const ownProfile = (profile, credentials = []) => ({
-  ...publicProfile(profile, []),
+  ...publicProfile(profile, [], { withContact: true }),
   location: { town: profile.location?.town, county: profile.location?.county, country: profile.location?.country },
   employment: {
     employer: profile.employment?.employer,
