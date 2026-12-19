@@ -4,6 +4,8 @@ const cors = require('cors');
 // Call only after connecting MongoDB: models bind to the SMS connection on import.
 function createApp() {
   const app = express();
+  // nginx proxies from loopback; trust it so rate limits see the visitor's IP.
+  app.set('trust proxy', 'loopback');
   const origins = (process.env.CORS_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173')
     .split(',').map(origin => origin.trim()).filter(Boolean);
   app.use(cors({ origin: origins }));

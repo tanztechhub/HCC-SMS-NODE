@@ -52,4 +52,16 @@ const getHccSmsDB = () => {
   return hccSmsConnection;
 };
 
-module.exports = { connectHccSmsDB, getHccSmsDB };
+// The alumni registry runs in "demo" mode (fictional alumni in a separate
+// database) until HCC_SMS_REGISTRY_MODE=live switches it to the school database.
+const getRegistryMode = () => (process.env.HCC_SMS_REGISTRY_MODE || 'demo').toLowerCase() === 'live' ? 'live' : 'demo';
+
+const getRegistryDB = () => {
+  // Read through module.exports so the offline check script can swap the connection.
+  const connection = module.exports.getHccSmsDB();
+  if (getRegistryMode() === 'live') return connection;
+  const dbName = (process.env.HCC_SMS_REGISTRY_DEMO_DB_NAME || `${process.env.HCC_SMS_DB_NAME || 'hcc'}_registry_demo`).toLowerCase();
+  return connection.useDb(dbName, { useCache: true });
+};
+
+module.exports = { connectHccSmsDB, getHccSmsDB, getRegistryDB, getRegistryMode };

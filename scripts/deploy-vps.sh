@@ -30,6 +30,6 @@ pm2 restart hcc-sms-server --update-env
 
 curl --fail --silent --show-error --retry 12 --retry-delay 2 \
   --retry-connrefused --max-time 5 http://127.0.0.1:4300/hcc-sms/api/health |
-  node -e 'let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{const h=JSON.parse(s);if(h.status!=="success"||h.failedRouteMounts!==0||h.mountedRoutes!==25)process.exit(1);console.log("Backend health passed: 25 route groups.");});'
+  node -e 'let s="";process.stdin.on("data",c=>s+=c);process.stdin.on("end",()=>{const h=JSON.parse(s);if(h.status!=="success"||h.failedRouteMounts!==0||h.mountedRoutes!==26)process.exit(1);console.log("Backend health passed: 26 route groups.");});'
 pm2 save
 echo "Deployed backend commit $revision"

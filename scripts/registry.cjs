@@ -1,0 +1,32 @@
+// Usage: node scripts/registry.cjs seed-demo | sync-live
+//   seed-demo  Replace the demo registry with fictional alumni (demo mode only).
+//   sync-live  Build registry profiles from the school's alumni records (live mode only).
+require('dotenv').config({ path: require('node:path').join(__dirname, '..', '.env'), quiet: true });
+const { connectHccSmsDB, getHccSmsDB, getRegistryMode } = require('../config/db');
+
+async function main() {
+  const command = process.argv[2];
+  if (!['seed-demo', 'sync-live'].includes(command)) throw new Error('Usage: node scripts/registry.cjs seed-demo | sync-live');
+  const mode = getRegistryMode();
+  if (command === 'seed-demo' && mode !== 'demo') throw new Error('seed-demo only runs with HCC_SMS_REGISTRY_MODE=demo.');
+  if (command === 'sync-live' && mode !== 'live') throw new Error('sync-live only runs with HCC_SMS_REGISTRY_MODE=live.');
+
+  await connectHccSmsDB();
+  const AlumniProfile = require('../models/alumniProfile');
+  const Credential = require('../models/credential');
+  await Promise.all([AlumniProfile.syncIndexes(), Credential.syncIndexes()]);
+
+  if (command === 'seed-demo') {
+    const { seedDemoRegistry } = require('../utils/registryDemoSeed');
+    console.log(`Database: ${AlumniProfile.db.name}`);
+    console.log(await seedDemoRegistry({ AlumniProfile, Credential }));
+  } else {
+    const Alumni = require('../models/alumni');
+    const { syncFromAlumni } = require('../utils/registry');
+    console.log(await syncFromAlumni({ Alumni, AlumniProfile, Credential }));
+  }
+}
+
+main()
+  .catch(error => { console.error(error.message); process.exitCode = 1; })
+  .finally(async () => { try { await getHccSmsDB().close(); } catch { /* Not connected. */ } });

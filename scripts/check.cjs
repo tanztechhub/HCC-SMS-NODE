@@ -34,13 +34,13 @@ async function check() {
       const response = await fetch(base + endpoint);
       assert.equal(response.status, 200);
       const body = await response.json();
-      assert.equal(body.mountedRoutes, 25);
+      assert.equal(body.mountedRoutes, 26);
       assert.equal(body.failedRouteMounts, 0);
     }
     const cors = await fetch(base + '/hcc-sms/api/health', { headers: { Origin: 'http://localhost:5173' } });
     assert.equal(cors.headers.get('access-control-allow-origin'), 'http://localhost:5173');
     assert.equal((await fetch(base + '/missing')).status, 404);
-    console.log('PASS: syntax, standalone imports, 25 route mounts, health endpoints, CORS and 404 handling. No live database accessed.');
+    console.log('PASS: syntax, standalone imports, 26 route mounts, health endpoints, CORS and 404 handling. No live database accessed.');
   } finally {
     await new Promise(resolve => server.close(resolve));
     await connection.close();
