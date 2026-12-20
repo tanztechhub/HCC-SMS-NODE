@@ -14,11 +14,13 @@ const Credential = require('../models/credential');
 const Alumni = require('../models/alumni');
 const Admin = require('../models/admin');
 const Course = require('../models/courses');
+const CertificateTemplate = require('../models/certificateTemplate');
 const {
   KENYA_COUNTIES, emailConfigured, escapeRegex, hashCode, newClaimCode, newCredentialId, newProfileNumber,
   ownProfile, publicCredential, publicProfile, publicSiteUrl, rateLimit, registryUploadDir, sendClaimCodeEmail, syncFromAlumni
 } = require('../utils/registry');
 const { DEMO_PASSWORD, seedDemoRegistry } = require('../utils/registryDemoSeed');
+const certificates = require('../utils/certificates');
 
 const router = express.Router();
 
@@ -27,6 +29,13 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 8 * 1024 * 1024 },
   fileFilter: (req, file, callback) => callback(null, Boolean(CERTIFICATE_TYPES[file.mimetype]))
+});
+
+// Certificate designs are images only: the admin editor has to show them on screen.
+const templateUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (req, file, callback) => callback(null, Boolean(certificates.TEMPLATE_TYPES[file.mimetype]))
 });
 
 const isDemo = () => getRegistryMode() === 'demo';
@@ -83,6 +92,37 @@ const sendCertificate = async (res, credential, disposition = 'inline') => {
     if (error.code === 'ENOENT') return fail(res, 404, 'The certificate file is missing. Please contact HCC.');
     throw error;
   }
+};
+
+// Draws the certificate from the template for this qualification. Anything not yet
+// verified is stamped so a preview can never pass for the real certificate.
+const sendGeneratedCertificate = async (res, credential, { disposition = 'inline', template } = {}) => {
+  const design = template || await certificates.findTemplateFor(CertificateTemplate, credential.qualification);
+  if (!design) return fail(res, 404, 'No certificate is available for this qualification yet.');
+  const profile = await AlumniProfile.findById(credential.profile).lean();
+  if (!profile) return fail(res, 404, 'No HCC credential matches this ID.');
+  let background;
+  try {
+    background = await certificates.readBackground(design);
+  } catch (error) {
+    if (error.code === 'ENOENT') return fail(res, 404, 'The certificate design file is missing. Please contact HCC.');
+    throw error;
+  }
+  const watermark = credential.status === 'verified' ? null : credential.status === 'revoked' ? 'REVOKED' : 'PREVIEW - NOT VERIFIED';
+  const pdf = await certificates.renderCertificate({
+    template: design,
+    background,
+    values: certificates.fieldValues(credential, profile),
+    watermark,
+    title: `${credential.qualification} - ${profile.firstName} ${profile.lastName}`
+  });
+  res.set({
+    'Content-Type': 'application/pdf',
+    'Content-Disposition': `${disposition}; filename="${credential.credentialId}.pdf"`,
+    'Cache-Control': 'private, max-age=300',
+    'X-Content-Type-Options': 'nosniff'
+  });
+  return res.send(Buffer.from(pdf));
 };
 
 const removeCertificateFile = async (storedName) => {
@@ -147,6 +187,13 @@ const setEmail = async (profile, email) => {
 // =====================================================================
 // PUBLIC: search, profiles and credential verification
 // =====================================================================
+
+// Keeps the "certificate available" flags on public credentials current (cheap: one
+// small query at most every 30 seconds).
+router.use(asyncHandler(async (req, res, next) => {
+  await certificates.refreshCoverage(CertificateTemplate);
+  next();
+}));
 
 const searchLimit = rateLimit({ windowMs: 60 * 1000, max: 120, keyPrefix: 'registry-search' });
 const verifyLimit = rateLimit({ windowMs: 60 * 1000, max: 60, keyPrefix: 'registry-verify' });
@@ -247,10 +294,13 @@ router.get('/verify/:credentialId', verifyLimit, asyncHandler(async (req, res) =
   });
 }));
 
+// An uploaded scan wins; otherwise the certificate is drawn from the matching template.
 router.get('/verify/:credentialId/certificate', verifyLimit, asyncHandler(async (req, res) => {
   const credential = await Credential.findOne({ credentialId: String(req.params.credentialId).trim().toUpperCase(), status: 'verified' }).lean();
   if (!credential) return fail(res, 404, 'No verified credential matches this ID.');
-  return sendCertificate(res, credential, req.query.download ? 'attachment' : 'inline');
+  const disposition = req.query.download ? 'attachment' : 'inline';
+  if (credential.certificate?.storedName) return sendCertificate(res, credential, disposition);
+  return sendGeneratedCertificate(res, credential, { disposition });
 }));
 
 // =====================================================================
@@ -600,6 +650,151 @@ router.delete('/admin/credentials/:id/certificate', requireAdmin, asyncHandler(a
   res.json({ success: true, message: 'Certificate removed.', data: credential });
 }));
 
+router.get('/admin/credentials/:id/certificate/generated', requireAdmin, asyncHandler(async (req, res) => {
+  const credential = isObjectId(req.params.id) ? await Credential.findById(req.params.id).lean() : null;
+  if (!credential) return fail(res, 404, 'Credential not found.');
+  return sendGeneratedCertificate(res, credential);
+}));
+
+// =====================================================================
+// CERTIFICATE TEMPLATES: one design per group of qualifications, drawn on demand
+// =====================================================================
+
+const templateSummary = (template) => {
+  const plain = template.toObject ? template.toObject() : template;
+  return { ...plain, background: { ...plain.background, storedName: undefined } };
+};
+
+const readTemplateSettings = (body) => {
+  const settings = certificates.readLayout(body);
+  if (body.name !== undefined) settings.name = clean(body.name, 120) || 'Certificate template';
+  if (Array.isArray(body.qualifications)) settings.qualifications = [...new Set(body.qualifications.map(name => clean(name, 160)).filter(Boolean))].slice(0, 100);
+  if (body.isDefault !== undefined) settings.isDefault = body.isDefault === true;
+  if (body.active !== undefined) settings.active = body.active !== false;
+  return settings;
+};
+
+const parseJsonField = (value) => {
+  if (typeof value !== 'string') return value || {};
+  try { return JSON.parse(value); } catch { return {}; }
+};
+
+const readUploadedBackground = (file) => certificates.saveBackground(file.buffer, file.mimetype, clean(file.originalname, 160))
+  .catch(() => null);
+
+// A qualification belongs to one template, and only one template is the fallback.
+const claimQualifications = async (template) => {
+  if (template.qualifications?.length) {
+    await CertificateTemplate.updateMany({ _id: { $ne: template._id } }, { $pull: { qualifications: { $in: template.qualifications } } });
+  }
+  if (template.isDefault) await CertificateTemplate.updateMany({ _id: { $ne: template._id } }, { isDefault: false });
+  await certificates.refreshCoverage(CertificateTemplate, { force: true });
+};
+
+router.get('/admin/certificate-templates', requireAdmin, asyncHandler(async (req, res) => {
+  const templates = await CertificateTemplate.find().sort({ createdAt: 1 }).lean();
+  res.json({
+    success: true,
+    data: templates.map(templateSummary),
+    placeholders: Object.entries(certificates.PLACEHOLDERS).map(([key, { label, sample }]) => ({ key, label, sample })),
+    fonts: Object.entries(certificates.FONTS).map(([key, { label }]) => ({ key, label }))
+  });
+}));
+
+// Either a design image (multipart "background") or { sample: true } to start from
+// the bundled HCC sample design.
+router.post('/admin/certificate-templates', requireAdmin, templateUpload.single('background'), asyncHandler(async (req, res) => {
+  const updatedBy = await adminName(req);
+  let template;
+  if (req.file) {
+    const background = await readUploadedBackground(req.file);
+    if (!background) return fail(res, 400, 'That image could not be read. Upload a PNG or JPG of the certificate design.');
+    template = await CertificateTemplate.create({
+      name: clean(req.file.originalname, 120)?.replace(/.(png|jpe?g)$/i, '') || 'Certificate template',
+      ...certificates.STARTER_LAYOUT,
+      ...readTemplateSettings(parseJsonField(req.body?.settings)),
+      background,
+      updatedBy
+    });
+  } else if (req.body?.sample === true || req.body?.sample === 'true') {
+    template = await certificates.createSampleTemplate(CertificateTemplate, { updatedBy });
+  } else {
+    return fail(res, 400, 'Upload the certificate design as a PNG or JPG image (up to 10 MB).');
+  }
+  await claimQualifications(template);
+  res.status(201).json({ success: true, message: 'Certificate template created.', data: templateSummary(template) });
+}));
+
+router.put('/admin/certificate-templates/:id', requireAdmin, asyncHandler(async (req, res) => {
+  const template = isObjectId(req.params.id) ? await CertificateTemplate.findById(req.params.id) : null;
+  if (!template) return fail(res, 404, 'Certificate template not found.');
+  template.set({ ...readTemplateSettings(req.body || {}), updatedBy: await adminName(req) });
+  await template.save();
+  await claimQualifications(template);
+  res.json({ success: true, message: 'Certificate template saved.', data: templateSummary(template) });
+}));
+
+router.post('/admin/certificate-templates/:id/background', requireAdmin, templateUpload.single('background'), asyncHandler(async (req, res) => {
+  const template = isObjectId(req.params.id) ? await CertificateTemplate.findById(req.params.id) : null;
+  if (!template) return fail(res, 404, 'Certificate template not found.');
+  if (!req.file) return fail(res, 400, 'Upload the certificate design as a PNG or JPG image (up to 10 MB).');
+  const background = await readUploadedBackground(req.file);
+  if (!background) return fail(res, 400, 'That image could not be read. Upload a PNG or JPG of the certificate design.');
+  const previous = template.background?.storedName;
+  template.background = background;
+  template.updatedBy = await adminName(req);
+  await template.save();
+  await certificates.removeBackground(previous);
+  res.json({ success: true, message: 'Certificate design replaced.', data: templateSummary(template) });
+}));
+
+router.delete('/admin/certificate-templates/:id', requireAdmin, asyncHandler(async (req, res) => {
+  const template = isObjectId(req.params.id) ? await CertificateTemplate.findByIdAndDelete(req.params.id) : null;
+  if (!template) return fail(res, 404, 'Certificate template not found.');
+  await certificates.removeBackground(template.background?.storedName);
+  await certificates.refreshCoverage(CertificateTemplate, { force: true });
+  res.json({ success: true, message: 'Certificate template deleted.' });
+}));
+
+router.get('/admin/certificate-templates/:id/background', requireAdmin, asyncHandler(async (req, res) => {
+  const template = isObjectId(req.params.id) ? await CertificateTemplate.findById(req.params.id).lean() : null;
+  if (!template) return fail(res, 404, 'Certificate template not found.');
+  try {
+    const data = await certificates.readBackground(template);
+    res.set({ 'Content-Type': template.background.mimeType, 'Cache-Control': 'private, max-age=300', 'X-Content-Type-Options': 'nosniff' });
+    return res.send(data);
+  } catch (error) {
+    if (error.code === 'ENOENT') return fail(res, 404, 'The certificate design file is missing.');
+    throw error;
+  }
+}));
+
+// Renders the layout being edited (unsaved) with sample details, or with a real
+// credential's details when credentialId is given.
+router.post('/admin/certificate-templates/:id/preview', requireAdmin, asyncHandler(async (req, res) => {
+  const template = isObjectId(req.params.id) ? await CertificateTemplate.findById(req.params.id).lean() : null;
+  if (!template) return fail(res, 404, 'Certificate template not found.');
+  const layout = { ...template, ...certificates.readLayout(req.body || {}) };
+  const credentialId = clean(req.body?.credentialId, 40)?.toUpperCase();
+  if (credentialId) {
+    const credential = await Credential.findOne({ credentialId }).lean();
+    if (!credential) return fail(res, 404, 'No credential matches that ID.');
+    return sendGeneratedCertificate(res, credential, { template: layout });
+  }
+  let background;
+  try {
+    background = await certificates.readBackground(template);
+  } catch (error) {
+    if (error.code === 'ENOENT') return fail(res, 404, 'The certificate design file is missing.');
+    throw error;
+  }
+  const pdf = await certificates.renderCertificate({
+    template, layout, background, values: certificates.sampleValues(), watermark: 'SAMPLE', title: 'Certificate preview'
+  });
+  res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': 'inline; filename="certificate-preview.pdf"', 'Cache-Control': 'no-store' });
+  return res.send(Buffer.from(pdf));
+}));
+
 router.post('/admin/sync', requireAdmin, asyncHandler(async (req, res) => {
   if (isDemo()) return fail(res, 400, 'The registry is in demo mode. Switch to live mode before importing real alumni records.');
   const summary = await syncFromAlumni({ Alumni, AlumniProfile, Credential });
@@ -611,12 +806,16 @@ router.post('/admin/demo/reset', requireAdmin, asyncHandler(async (req, res) => 
   const certificates = await Credential.find({ isDemo: true, 'certificate.storedName': { $exists: true } }).lean();
   await Promise.all(certificates.map(credential => removeCertificateFile(credential.certificate.storedName)));
   const summary = await seedDemoRegistry({ AlumniProfile, Credential });
+  // Give the demo a certificate design to show if it has none.
+  if (!(await CertificateTemplate.exists({}))) {
+    await certificates.createSampleTemplate(CertificateTemplate, { updatedBy: 'Demo setup', isDefault: true });
+  }
   res.json({ success: true, message: `Demo registry reset with ${summary.profiles} alumni and ${summary.credentials} qualifications.`, data: summary });
 }));
 
 router.use((error, req, res, next) => {
   if (error instanceof multer.MulterError) {
-    return fail(res, 400, error.code === 'LIMIT_FILE_SIZE' ? 'Certificate files must be 8 MB or smaller.' : error.message);
+    return fail(res, 400, error.code === 'LIMIT_FILE_SIZE' ? 'That file is too large (certificates up to 8 MB, designs up to 10 MB).' : error.message);
   }
   return next(error);
 });

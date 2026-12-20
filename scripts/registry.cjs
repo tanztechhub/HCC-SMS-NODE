@@ -22,6 +22,12 @@ async function main() {
     const { seedDemoRegistry } = require('../utils/registryDemoSeed');
     console.log(`Database: ${AlumniProfile.db.name}`);
     console.log(await seedDemoRegistry({ AlumniProfile, Credential }));
+    const CertificateTemplate = require('../models/certificateTemplate');
+    if (!(await CertificateTemplate.exists({}))) {
+      const { createSampleTemplate } = require('../utils/certificates');
+      await createSampleTemplate(CertificateTemplate, { updatedBy: 'Demo setup', isDefault: true });
+      console.log('Added the sample certificate design as the default template.');
+    }
   } else {
     const Alumni = require('../models/alumni');
     const { syncFromAlumni } = require('../utils/registry');

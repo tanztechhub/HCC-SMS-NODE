@@ -11,7 +11,7 @@ API routes live in `routes/registry.js`, mounted at `/hcc-sms/registry`.
 | `/alumni/:profileNumber` | Public | Alumnus profile with verified qualifications |
 | `/verify`, `/verify/:credentialId` | Public | Check a certificate by its credential ID; shows a QR code |
 | `/alumni/portal/login`, `/alumni/portal` | Alumni | Activate with a one-time code, then edit contact, employment, location and privacy |
-| `/admin-dashboard/alumni-registry` | Admins | Manage profiles and qualifications, verify or revoke, attach certificates, issue access codes, website embed snippet |
+| `/admin-dashboard/alumni-registry` | Admins | Manage profiles and qualifications, verify or revoke, attach certificates, certificate designs, issue access codes, website embed snippet |
 
 Add `?embed=1` to any public page to drop the header and footer for an iframe on
 the HCC website. The page reports its height via `postMessage`, and the admin
@@ -29,6 +29,29 @@ screen provides the ready-made snippet.
   `visibility.showContact`.
 - Alumni can hide themselves from search; their credentials still verify by ID.
   Hiding location also removes them from location searches.
+
+## Certificates
+
+A credential's certificate comes from one of two sources, in this order:
+
+1. **An uploaded file** (PDF, JPG or PNG) attached to that one qualification.
+2. **A certificate design** (`CertificateTemplate`, in `models/certificateTemplate.js`). An admin
+   uploads a blank certificate as PNG or JPG once, under **Certificate designs** on the admin
+   screen. They place text lines and a QR code on it, and choose which qualifications it covers,
+   or tick "every qualification without its own design". The PDF is drawn on demand in
+   `utils/certificates.js`, so no per-person files are stored.
+
+Text lines use placeholders such as `{fullName}`, `{qualification}`, `{awardedOn}` and
+`{credentialId}`. A line is left off when one of its placeholders is empty. Positions are stored
+as fractions of the design and sizes as a percentage of its width, so a sharper copy of the same
+design can replace it without breaking the layout. The QR code links to the credential's verify
+page.
+
+The public `/verify/:credentialId/certificate` serves verified credentials only. Admins can
+preview any credential: pending ones are stamped "PREVIEW - NOT VERIFIED" and revoked ones
+"REVOKED". **Start from the HCC sample design** uses
+`assets/certificates/hcc-sample-background.jpg`. The script font is Great Vibes (OFL, licence
+alongside it). Demo resets add the sample design as the default when demo mode has none.
 
 ## Modes
 
@@ -53,6 +76,6 @@ screen provides the ready-made snippet.
 3. Import alumni records, review and verify qualifications, and attach certificate scans.
 4. Print each credential ID (and the QR code from its verify page) on issued certificates.
 
-Certificate files are stored on the server disk, not in Git or Cloudinary, under
-`HCC_SMS_REGISTRY_UPLOAD_DIR` (default `~/hcc-sms-registry-uploads/<mode>/`).
+Certificate files and design images (in `templates/`) are stored on the server disk, not in Git
+or Cloudinary, under `HCC_SMS_REGISTRY_UPLOAD_DIR` (default `~/hcc-sms-registry-uploads/<mode>/`).
 Include that folder in backups.

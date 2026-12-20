@@ -2,6 +2,7 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
 const { getRegistryMode } = require('../config/db');
+const { templateCovers } = require('./certificateCoverage');
 
 const KENYA_COUNTIES = [
   'Baringo', 'Bomet', 'Bungoma', 'Busia', 'Elgeyo-Marakwet', 'Embu', 'Garissa', 'Homa Bay', 'Isiolo', 'Kajiado',
@@ -50,7 +51,9 @@ const publicCredential = (credential) => ({
   awardedOn: credential.awardedOn,
   status: credential.status,
   verifiedAt: credential.verifiedAt,
-  hasCertificate: Boolean(credential.certificate?.storedName),
+  // Either an uploaded scan, or a verified qualification that a certificate template covers.
+  hasCertificate: Boolean(credential.certificate?.storedName)
+    || (credential.status === 'verified' && templateCovers(credential.qualification)),
   verifyUrl: `${publicSiteUrl()}/verify/${credential.credentialId}`
 });
 
