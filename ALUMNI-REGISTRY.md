@@ -11,11 +11,7 @@ API routes live in `routes/registry.js`, mounted at `/hcc-sms/registry`.
 | `/alumni/:profileNumber` | Public | Alumnus profile with verified qualifications |
 | `/verify`, `/verify/:credentialId` | Public | Check a certificate by its credential ID; shows a QR code |
 | `/alumni/portal/login`, `/alumni/portal` | Alumni | Activate with a one-time code, then edit contact, employment, location and privacy |
-| `/admin-dashboard/alumni-registry` | Admins | Manage profiles and qualifications, verify or revoke, certificate designs, issue access codes, website embed snippet |
-
-Add `?embed=1` to any public page to drop the header and footer for an iframe on
-the HCC website. The page reports its height via `postMessage`, and the admin
-screen provides the ready-made snippet.
+| `/admin-dashboard/alumni-registry` | Admins | Manage profiles and qualifications, verify or revoke, certificate designs, issue access codes |
 
 ## Data and privacy
 
