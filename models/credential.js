@@ -25,15 +25,6 @@ const CredentialSchema = new mongoose.Schema({
   verifiedBy: String,
   revokedAt: Date,
   revokedReason: String,
-  certificate: {
-    originalName: String,
-    storedName: String,
-    mimeType: String,
-    size: Number,
-    sha256: String,
-    uploadedAt: Date,
-    uploadedBy: String
-  },
   isDemo: { type: Boolean, default: false }
 }, { timestamps: true });
 

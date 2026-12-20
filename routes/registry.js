@@ -1,6 +1,3 @@
-const crypto = require('node:crypto');
-const fs = require('node:fs/promises');
-const path = require('node:path');
 const express = require('express');
 const asyncHandler = require('express-async-handler');
 const bcrypt = require('bcrypt');
@@ -17,19 +14,12 @@ const Course = require('../models/courses');
 const CertificateTemplate = require('../models/certificateTemplate');
 const {
   KENYA_COUNTIES, emailConfigured, escapeRegex, hashCode, newClaimCode, newCredentialId, newProfileNumber,
-  ownProfile, publicCredential, publicProfile, publicSiteUrl, rateLimit, registryUploadDir, sendClaimCodeEmail, syncFromAlumni
+  ownProfile, publicCredential, publicProfile, publicSiteUrl, rateLimit, sendClaimCodeEmail, syncFromAlumni
 } = require('../utils/registry');
 const { DEMO_PASSWORD, seedDemoRegistry } = require('../utils/registryDemoSeed');
 const certificates = require('../utils/certificates');
 
 const router = express.Router();
-
-const CERTIFICATE_TYPES = { 'application/pdf': '.pdf', 'image/jpeg': '.jpg', 'image/png': '.png' };
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 8 * 1024 * 1024 },
-  fileFilter: (req, file, callback) => callback(null, Boolean(CERTIFICATE_TYPES[file.mimetype]))
-});
 
 // Certificate designs are images only: the admin editor has to show them on screen.
 const templateUpload = multer({
@@ -73,27 +63,6 @@ const findByIdentifier = (identifier) => {
     : { admissionNumbers: new RegExp(`^${escapeRegex(value)}$`, 'i') });
 };
 
-const certificatePath = (storedName) => path.join(registryUploadDir(), path.basename(storedName));
-
-const sendCertificate = async (res, credential, disposition = 'inline') => {
-  const file = credential.certificate;
-  if (!file?.storedName) return fail(res, 404, 'No certificate file has been attached.');
-  try {
-    const data = await fs.readFile(certificatePath(file.storedName));
-    const extension = CERTIFICATE_TYPES[file.mimeType] || '';
-    res.set({
-      'Content-Type': file.mimeType,
-      'Content-Disposition': `${disposition}; filename="${credential.credentialId}${extension}"`,
-      'Cache-Control': 'private, max-age=300',
-      'X-Content-Type-Options': 'nosniff'
-    });
-    return res.send(data);
-  } catch (error) {
-    if (error.code === 'ENOENT') return fail(res, 404, 'The certificate file is missing. Please contact HCC.');
-    throw error;
-  }
-};
-
 // Draws the certificate from the template for this qualification. Anything not yet
 // verified is stamped so a preview can never pass for the real certificate.
 const sendGeneratedCertificate = async (res, credential, { disposition = 'inline', template } = {}) => {
@@ -123,11 +92,6 @@ const sendGeneratedCertificate = async (res, credential, { disposition = 'inline
     'X-Content-Type-Options': 'nosniff'
   });
   return res.send(Buffer.from(pdf));
-};
-
-const removeCertificateFile = async (storedName) => {
-  if (!storedName) return;
-  await fs.rm(certificatePath(storedName), { force: true });
 };
 
 const readCredentialInput = (body) => {
@@ -294,13 +258,11 @@ router.get('/verify/:credentialId', verifyLimit, asyncHandler(async (req, res) =
   });
 }));
 
-// An uploaded scan wins; otherwise the certificate is drawn from the matching template.
+// Every certificate is drawn from the certificate design that covers its qualification.
 router.get('/verify/:credentialId/certificate', verifyLimit, asyncHandler(async (req, res) => {
   const credential = await Credential.findOne({ credentialId: String(req.params.credentialId).trim().toUpperCase(), status: 'verified' }).lean();
   if (!credential) return fail(res, 404, 'No verified credential matches this ID.');
-  const disposition = req.query.download ? 'attachment' : 'inline';
-  if (credential.certificate?.storedName) return sendCertificate(res, credential, disposition);
-  return sendGeneratedCertificate(res, credential, { disposition });
+  return sendGeneratedCertificate(res, credential, { disposition: req.query.download ? 'attachment' : 'inline' });
 }));
 
 // =====================================================================
@@ -405,14 +367,19 @@ const adminProfile = (profile) => {
 };
 
 router.get('/admin/overview', requireAdmin, asyncHandler(async (req, res) => {
-  const [profiles, listed, claimed, statusCounts, certificates] = await Promise.all([
+  const [profiles, listed, claimed, statusCounts, certificatesAvailable] = await Promise.all([
     AlumniProfile.countDocuments(),
     // Same rule as the public search: listed, with at least one verified qualification.
     Credential.distinct('profile', { status: 'verified' })
       .then(ids => AlumniProfile.countDocuments({ _id: { $in: ids }, 'visibility.listed': { $ne: false } })),
     AlumniProfile.countDocuments({ 'account.claimedAt': { $exists: true } }),
     Credential.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
-    Credential.countDocuments({ 'certificate.storedName': { $exists: true } })
+    CertificateTemplate.find({ active: true }).select('qualifications isDefault').lean().then(templates => {
+      if (!templates.length) return 0;
+      const filter = { status: 'verified' };
+      if (!templates.some(template => template.isDefault)) filter.qualification = { $in: templates.flatMap(template => template.qualifications || []) };
+      return Credential.countDocuments(filter);
+    })
   ]);
   const credentials = Object.fromEntries(['pending', 'verified', 'revoked'].map(status => [status, statusCounts.find(row => row._id === status)?.count || 0]));
   res.json({
@@ -423,7 +390,7 @@ router.get('/admin/overview', requireAdmin, asyncHandler(async (req, res) => {
       siteUrl: publicSiteUrl(),
       demoPassword: isDemo() ? DEMO_PASSWORD : undefined,
       alumniRecords: await Alumni.countDocuments(),
-      profiles, listed, claimed, certificates, credentials
+      profiles, listed, claimed, certificates: certificatesAvailable, credentials
     }
   });
 }));
@@ -519,8 +486,6 @@ router.put('/admin/profiles/:id', requireAdmin, asyncHandler(async (req, res) =>
 router.delete('/admin/profiles/:id', requireAdmin, asyncHandler(async (req, res) => {
   const profile = isObjectId(req.params.id) ? await AlumniProfile.findById(req.params.id) : null;
   if (!profile) return fail(res, 404, 'Alumni profile not found.');
-  const credentials = await Credential.find({ profile: profile._id }).lean();
-  await Promise.all(credentials.map(credential => removeCertificateFile(credential.certificate?.storedName)));
   await Credential.deleteMany({ profile: profile._id });
   await profile.deleteOne();
   res.json({ success: true, message: 'Alumni profile and its credentials were deleted.' });
@@ -569,7 +534,6 @@ router.put('/admin/credentials/:id', requireAdmin, asyncHandler(async (req, res)
 router.delete('/admin/credentials/:id', requireAdmin, asyncHandler(async (req, res) => {
   const credential = isObjectId(req.params.id) ? await Credential.findById(req.params.id) : null;
   if (!credential) return fail(res, 404, 'Credential not found.');
-  await removeCertificateFile(credential.certificate?.storedName);
   await credential.deleteOne();
   res.json({ success: true, message: 'Qualification deleted.' });
 }));
@@ -612,44 +576,6 @@ router.post('/admin/credentials/:id/revoke', requireAdmin, asyncHandler(async (r
   credential.revokedReason = reason;
   await credential.save();
   res.json({ success: true, message: 'Qualification revoked.', data: credential });
-}));
-
-router.post('/admin/credentials/:id/certificate', requireAdmin, upload.single('certificate'), asyncHandler(async (req, res) => {
-  const credential = isObjectId(req.params.id) ? await Credential.findById(req.params.id) : null;
-  if (!credential) return fail(res, 404, 'Credential not found.');
-  if (!req.file) return fail(res, 400, 'Upload a PDF, JPG or PNG certificate up to 8 MB.');
-  const extension = CERTIFICATE_TYPES[req.file.mimetype];
-  const storedName = `${credential.credentialId}-${crypto.randomBytes(6).toString('hex')}${extension}`;
-  await fs.mkdir(registryUploadDir(), { recursive: true });
-  await fs.writeFile(certificatePath(storedName), req.file.buffer, { mode: 0o640 });
-  const previous = credential.certificate?.storedName;
-  credential.certificate = {
-    originalName: clean(req.file.originalname, 160),
-    storedName,
-    mimeType: req.file.mimetype,
-    size: req.file.size,
-    sha256: crypto.createHash('sha256').update(req.file.buffer).digest('hex'),
-    uploadedAt: new Date(),
-    uploadedBy: await adminName(req)
-  };
-  await credential.save();
-  if (previous && previous !== storedName) await removeCertificateFile(previous);
-  res.json({ success: true, message: 'Certificate attached.', data: credential });
-}));
-
-router.get('/admin/credentials/:id/certificate', requireAdmin, asyncHandler(async (req, res) => {
-  const credential = isObjectId(req.params.id) ? await Credential.findById(req.params.id).lean() : null;
-  if (!credential) return fail(res, 404, 'Credential not found.');
-  return sendCertificate(res, credential);
-}));
-
-router.delete('/admin/credentials/:id/certificate', requireAdmin, asyncHandler(async (req, res) => {
-  const credential = isObjectId(req.params.id) ? await Credential.findById(req.params.id) : null;
-  if (!credential) return fail(res, 404, 'Credential not found.');
-  await removeCertificateFile(credential.certificate?.storedName);
-  credential.certificate = undefined;
-  await credential.save();
-  res.json({ success: true, message: 'Certificate removed.', data: credential });
 }));
 
 router.get('/admin/credentials/:id/certificate/generated', requireAdmin, asyncHandler(async (req, res) => {
@@ -712,7 +638,7 @@ router.post('/admin/certificate-templates', requireAdmin, templateUpload.single(
     const background = await readUploadedBackground(req.file);
     if (!background) return fail(res, 400, 'That image could not be read. Upload a PNG or JPG of the certificate design.');
     template = await CertificateTemplate.create({
-      name: clean(req.file.originalname, 120)?.replace(/.(png|jpe?g)$/i, '') || 'Certificate template',
+      name: clean(req.file.originalname, 120)?.replace(/\.(png|jpe?g)$/i, '') || 'Certificate template',
       ...certificates.STARTER_LAYOUT,
       ...readTemplateSettings(parseJsonField(req.body?.settings)),
       background,
@@ -805,8 +731,6 @@ router.post('/admin/sync', requireAdmin, asyncHandler(async (req, res) => {
 
 router.post('/admin/demo/reset', requireAdmin, asyncHandler(async (req, res) => {
   if (!isDemo()) return fail(res, 400, 'Demo data can only be reset in demo mode.');
-  const certificates = await Credential.find({ isDemo: true, 'certificate.storedName': { $exists: true } }).lean();
-  await Promise.all(certificates.map(credential => removeCertificateFile(credential.certificate.storedName)));
   const summary = await seedDemoRegistry({ AlumniProfile, Credential });
   // Give the demo a certificate design to show if it has none.
   if (!(await CertificateTemplate.exists({}))) {
@@ -817,7 +741,7 @@ router.post('/admin/demo/reset', requireAdmin, asyncHandler(async (req, res) => 
 
 router.use((error, req, res, next) => {
   if (error instanceof multer.MulterError) {
-    return fail(res, 400, error.code === 'LIMIT_FILE_SIZE' ? 'That file is too large (certificates up to 8 MB, designs up to 10 MB).' : error.message);
+    return fail(res, 400, error.code === 'LIMIT_FILE_SIZE' ? 'Certificate designs must be 10 MB or smaller.' : error.message);
   }
   return next(error);
 });

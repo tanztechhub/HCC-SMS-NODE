@@ -51,9 +51,8 @@ const publicCredential = (credential) => ({
   awardedOn: credential.awardedOn,
   status: credential.status,
   verifiedAt: credential.verifiedAt,
-  // Either an uploaded scan, or a verified qualification that a certificate template covers.
-  hasCertificate: Boolean(credential.certificate?.storedName)
-    || (credential.status === 'verified' && templateCovers(credential.qualification)),
+  // Certificates are generated from the design covering the qualification, once verified.
+  hasCertificate: credential.status === 'verified' && templateCovers(credential.qualification),
   verifyUrl: `${publicSiteUrl()}/verify/${credential.credentialId}`
 });
 
