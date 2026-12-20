@@ -407,7 +407,9 @@ const adminProfile = (profile) => {
 router.get('/admin/overview', requireAdmin, asyncHandler(async (req, res) => {
   const [profiles, listed, claimed, statusCounts, certificates] = await Promise.all([
     AlumniProfile.countDocuments(),
-    AlumniProfile.countDocuments({ 'visibility.listed': { $ne: false } }),
+    // Same rule as the public search: listed, with at least one verified qualification.
+    Credential.distinct('profile', { status: 'verified' })
+      .then(ids => AlumniProfile.countDocuments({ _id: { $in: ids }, 'visibility.listed': { $ne: false } })),
     AlumniProfile.countDocuments({ 'account.claimedAt': { $exists: true } }),
     Credential.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
     Credential.countDocuments({ 'certificate.storedName': { $exists: true } })
