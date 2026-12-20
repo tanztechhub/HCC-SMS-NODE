@@ -11,7 +11,7 @@ API routes live in `routes/registry.js`, mounted at `/hcc-sms/registry`.
 | `/alumni/:profileNumber` | Public | Alumnus profile with verified qualifications |
 | `/verify`, `/verify/:credentialId` | Public | Check a certificate by its credential ID; shows a QR code |
 | `/alumni/portal/login`, `/alumni/portal` | Alumni | Activate with a one-time code, then edit contact, employment, location and privacy |
-| `/admin-dashboard/alumni-registry` | Admins | Manage profiles and qualifications, verify or revoke, certificate designs, issue access codes |
+| `/admin-dashboard/alumni` | Admins | Alumni list: manage profiles and qualifications, verify or revoke, certificate designs, issue access codes |
 
 ## Data and privacy
 
@@ -56,18 +56,25 @@ alongside it). Demo resets add the sample design as the default when demo mode h
   with fictional alumni. Activation codes are shown on screen instead of emailed.
   Seeded alumni marked activated sign in with `Demo@2026`. Reset from the admin
   screen or with `node scripts/registry.cjs seed-demo`.
-- **live**: registry collections live in the school database. Import graduated
-  students with **Import from alumni records** (or `node scripts/registry.cjs sync-live`).
-  This groups each person's alumni records into one profile (national ID, then email,
-  then admission number). It can be re-run safely, and imported qualifications start as
-  awaiting verification.
+- **live**: registry collections live in the school database. Graduating a student
+  (`POST /students/:id/graduate`) publishes them straight away (`utils/registryGraduates.js`).
+  Their qualification is created as **verified**, because graduating is HCC's sign-off.
+  Opening the admin Alumni page re-runs the same sync at most every 5 minutes, to catch any
+  graduation whose registry step failed. `node scripts/registry.cjs sync-live` does the same
+  by hand. The sync groups each person's alumni records into one profile and can be re-run
+  safely. Qualifications added by hand on a profile still start as awaiting verification.
+
+The admin **Alumni** page (`/admin-dashboard/alumni`) is the registry admin. It replaced the
+old Alumni list, and each profile shows the school records behind it (fees, exam scores,
+tutor, masterlist details). The `alumnis` collection is still the school's record, used by
+reports, the newsletter and feedback.
 
 ## Going live checklist
 
 1. Set `HCC_SMS_REGISTRY_MODE=live` in `server/.env` and run `pm2 restart hcc-sms-server --update-env`.
 2. Configure `HCC_SMS_EMAIL` / `HCC_SMS_EMAIL_PASSWORD` so alumni receive activation
    codes. Until then, admins issue codes with **Generate access code**.
-3. Import alumni records, review and verify qualifications.
+3. Graduates appear automatically. Past alumni records are picked up by the first sync.
 4. Add a certificate design covering the qualifications (or the sample design as the default).
 
 Certificate design images (in `templates/`) are stored on the server disk, not in Git

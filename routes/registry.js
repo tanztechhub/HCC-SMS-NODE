@@ -14,10 +14,11 @@ const Course = require('../models/courses');
 const CertificateTemplate = require('../models/certificateTemplate');
 const {
   KENYA_COUNTIES, emailConfigured, escapeRegex, hashCode, newClaimCode, newCredentialId, newProfileNumber,
-  ownProfile, publicCredential, publicProfile, publicSiteUrl, rateLimit, sendClaimCodeEmail, syncFromAlumni
+  ownProfile, publicCredential, publicProfile, publicSiteUrl, rateLimit, sendClaimCodeEmail
 } = require('../utils/registry');
 const { DEMO_PASSWORD, seedDemoRegistry } = require('../utils/registryDemoSeed');
 const certificates = require('../utils/certificates');
+const { syncGraduates } = require('../utils/registryGraduates');
 
 const router = express.Router();
 
@@ -367,6 +368,8 @@ const adminProfile = (profile) => {
 };
 
 router.get('/admin/overview', requireAdmin, asyncHandler(async (req, res) => {
+  // Picks up any graduation whose registry step failed (no-op if run recently).
+  await syncGraduates().catch(error => console.error(`Alumni registry catch-up failed: ${error.message}`));
   const [profiles, listed, claimed, statusCounts, certificatesAvailable] = await Promise.all([
     AlumniProfile.countDocuments(),
     // Same rule as the public search: listed, with at least one verified qualification.
@@ -436,8 +439,16 @@ router.get('/admin/profiles', requireAdmin, asyncHandler(async (req, res) => {
 router.get('/admin/profiles/:id', requireAdmin, asyncHandler(async (req, res) => {
   const profile = isObjectId(req.params.id) ? await AlumniProfile.findById(req.params.id) : null;
   if (!profile) return fail(res, 404, 'Alumni profile not found.');
-  const credentials = await Credential.find({ profile: profile._id }).sort({ completedOn: -1 }).lean();
-  res.json({ success: true, data: { ...adminProfile(profile), credentials } });
+  const [credentials, schoolRecords] = await Promise.all([
+    Credential.find({ profile: profile._id }).sort({ completedOn: -1 }).lean(),
+    // The school's own graduation records for this person (fees, exam scores, tutor).
+    profile.sourceAlumniIds?.length
+      ? Alumni.find({ _id: { $in: profile.sourceAlumniIds } })
+        .select('admissionNumber courseName academicYear admissionDate graduationDate courseFee upfrontFee exams tutorName recordOrigin importSource')
+        .sort({ graduationDate: -1 }).lean()
+      : []
+  ]);
+  res.json({ success: true, data: { ...adminProfile(profile), credentials, schoolRecords } });
 }));
 
 router.post('/admin/profiles', requireAdmin, asyncHandler(async (req, res) => {
@@ -721,12 +732,6 @@ router.post('/admin/certificate-templates/:id/preview', requireAdmin, asyncHandl
   });
   res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': 'inline; filename="certificate-preview.pdf"', 'Cache-Control': 'no-store' });
   return res.send(Buffer.from(pdf));
-}));
-
-router.post('/admin/sync', requireAdmin, asyncHandler(async (req, res) => {
-  if (isDemo()) return fail(res, 400, 'The registry is in demo mode. Switch to live mode before importing real alumni records.');
-  const summary = await syncFromAlumni({ Alumni, AlumniProfile, Credential });
-  res.json({ success: true, message: `Imported ${summary.credentialsCreated} new qualification(s).`, data: summary });
 }));
 
 router.post('/admin/demo/reset', requireAdmin, asyncHandler(async (req, res) => {

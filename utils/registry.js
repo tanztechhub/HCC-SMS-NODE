@@ -229,7 +229,9 @@ const groupPeople = (records) => {
 
 // Builds registry profiles from the school's alumni records: one profile per person,
 // one pending credential per passed course. Safe to re-run; existing edits are kept.
-const syncFromAlumni = async ({ Alumni, AlumniProfile, Credential, dryRun = false }) => {
+// verifiedBy: set when the records are graduations HCC has already signed off, so the
+// qualifications are published straight away instead of waiting for verification.
+const syncFromAlumni = async ({ Alumni, AlumniProfile, Credential, dryRun = false, verifiedBy }) => {
   const records = await Alumni.find().lean();
   const summary = { dryRun, alumniRecords: records.length, notPassed: 0, people: 0, profilesCreated: 0, profilesUpdated: 0, credentialsCreated: 0, skipped: 0 };
 
@@ -293,7 +295,11 @@ const syncFromAlumni = async ({ Alumni, AlumniProfile, Credential, dryRun = fals
         sourceAlumniId: record._id,
         exams,
         completedOn: examDate,
-        status: 'pending'
+        // Graduated in this system: the graduation date is the award date.
+        awardedOn: record.recordOrigin === 'masterlist' ? undefined : examDate,
+        ...(verifiedBy
+          ? { status: 'verified', verifiedAt: new Date(), verifiedBy }
+          : { status: 'pending' })
       });
       summary.credentialsCreated += 1;
     }

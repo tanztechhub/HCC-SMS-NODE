@@ -111,7 +111,8 @@ const fieldValues = (credential, profile) => {
     result: results.join(' / '),
     examDate: longDate(lastExamDate || credential.completedOn),
     completedOn: longDate(credential.completedOn),
-    awardedOn: longDate(credential.awardedOn || credential.verifiedAt),
+    // Imported records have no award date; the exam date is the closest true date.
+    awardedOn: longDate(credential.awardedOn || credential.completedOn),
     credentialId: credential.credentialId || '',
     admissionNumber: credential.admissionNumber || '',
     verifyUrl: verifyUrl.replace(/^https?:\/\//, ''),

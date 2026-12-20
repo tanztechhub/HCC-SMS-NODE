@@ -10,6 +10,7 @@ const Group = require('../models/group');
 const Exam = require('../models/exam');
 const multer = require('multer');
 const Alumni = require('../models/alumni');
+const { syncGraduates } = require('../utils/registryGraduates');
 const Receipt = require('../models/receipt');
 const { deleteFromCloudinary, uploadBufferToCloudinary } = require('../utils/cloudinaryTenant');
 const { sendAdmissionLetterShareEmail } = require('../utils/emailService');
@@ -1303,6 +1304,10 @@ router.post('/:studentId/graduate', asyncHandler(async (req, res) => {
 
     await session.commitTransaction();
     session.endSession();
+
+    // Publish the graduate in the alumni registry. Graduation already succeeded, so a
+    // failure here is only logged; the registry's catch-up adds them later.
+    await syncGraduates({ force: true }).catch(error => console.error(`Alumni registry update failed: ${error.message}`));
 
     res.json({
       success: true,

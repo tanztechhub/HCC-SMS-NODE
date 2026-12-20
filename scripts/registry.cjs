@@ -1,6 +1,7 @@
 // Usage: node scripts/registry.cjs seed-demo | sync-live [--dry-run]
 //   seed-demo  Replace the demo registry with fictional alumni (demo mode only).
-//   sync-live  Build registry profiles from the school's alumni records (live mode only).
+//   sync-live  Publish graduates from the alumni records in the registry (live mode only;
+//              normally automatic on graduation).
 //              --dry-run reports what would be imported without writing anything.
 require('dotenv').config({ path: require('node:path').join(__dirname, '..', '.env'), quiet: true });
 const { connectHccSmsDB, getHccSmsDB, getRegistryMode } = require('../config/db');
@@ -32,7 +33,8 @@ async function main() {
     const Alumni = require('../models/alumni');
     const { syncFromAlumni } = require('../utils/registry');
     console.log(`Database: ${AlumniProfile.db.name}${dryRun ? ' (dry run, nothing written)' : ''}`);
-    console.log(await syncFromAlumni({ Alumni, AlumniProfile, Credential, dryRun }));
+    // Graduates are published as verified, the same as a graduation in the app.
+    console.log(await syncFromAlumni({ Alumni, AlumniProfile, Credential, dryRun, verifiedBy: 'Graduation' }));
   }
 }
 
