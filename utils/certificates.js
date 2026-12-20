@@ -298,8 +298,25 @@ const createSampleTemplate = async (CertificateTemplate, { updatedBy, isDefault 
   return template;
 };
 
+// The PDF for one credential, drawn from the design covering its qualification (or the
+// given one). Returns null when no design covers it; a missing design file throws ENOENT.
+// Anything not verified is stamped so it can never pass for the real certificate.
+const renderCredentialCertificate = async ({ credential, profile, template }) => {
+  const CertificateTemplate = require('../models/certificateTemplate');
+  const design = template || await findTemplateFor(CertificateTemplate, credential.qualification);
+  if (!design) return null;
+  const watermark = credential.status === 'verified' ? null : credential.status === 'revoked' ? 'REVOKED' : 'PREVIEW - NOT VERIFIED';
+  return renderCertificate({
+    template: design,
+    background: await readBackground(design),
+    values: fieldValues(credential, profile),
+    watermark,
+    title: `${credential.qualification} - ${profile.firstName} ${profile.lastName}`
+  });
+};
+
 module.exports = {
   FONTS, PLACEHOLDERS, STARTER_LAYOUT, TEMPLATE_TYPES,
   createSampleTemplate, fieldValues, findTemplateFor, readBackground, readLayout, refreshCoverage,
-  removeBackground, renderCertificate, sampleValues, saveBackground
+  removeBackground, renderCertificate, renderCredentialCertificate, sampleValues, saveBackground
 };

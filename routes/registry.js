@@ -68,26 +68,19 @@ const findByIdentifier = (identifier) => {
 
 // Draws the certificate from the template for this qualification. Anything not yet
 // verified is stamped so a preview can never pass for the real certificate.
-const sendGeneratedCertificate = async (res, credential, { disposition = 'inline', template } = {}) => {
-  const design = template || await certificates.findTemplateFor(CertificateTemplate, credential.qualification);
-  if (!design) return fail(res, 404, 'No certificate is available for this qualification yet.');
+// publicOnly: the public site never shows a current student's certificate; they are
+// only on the public registry once they graduate.
+const sendGeneratedCertificate = async (res, credential, { disposition = 'inline', template, publicOnly = false } = {}) => {
   const profile = await AlumniProfile.findById(credential.profile).lean();
-  if (!profile) return fail(res, 404, 'No HCC credential matches this ID.');
-  let background;
+  if (!profile || (publicOnly && profile.enrolled)) return fail(res, 404, 'No verified credential matches this ID.');
+  let pdf;
   try {
-    background = await certificates.readBackground(design);
+    pdf = await certificates.renderCredentialCertificate({ credential, profile, template });
   } catch (error) {
     if (error.code === 'ENOENT') return fail(res, 404, 'The certificate design file is missing. Please contact HCC.');
     throw error;
   }
-  const watermark = credential.status === 'verified' ? null : credential.status === 'revoked' ? 'REVOKED' : 'PREVIEW - NOT VERIFIED';
-  const pdf = await certificates.renderCertificate({
-    template: design,
-    background,
-    values: certificates.fieldValues(credential, profile),
-    watermark,
-    title: `${credential.qualification} - ${profile.firstName} ${profile.lastName}`
-  });
+  if (!pdf) return fail(res, 404, 'No certificate is available for this qualification yet.');
   res.set({
     'Content-Type': 'application/pdf',
     'Content-Disposition': `${disposition}; filename="${credential.credentialId}.pdf"`,
@@ -243,7 +236,8 @@ router.get('/verify/:credentialId', verifyLimit, asyncHandler(async (req, res) =
   const credential = await Credential.findOne({ credentialId: String(req.params.credentialId).trim().toUpperCase() }).lean();
   if (!credential) return fail(res, 404, 'No HCC credential matches this ID. Check the ID and try again.');
   const profile = await AlumniProfile.findById(credential.profile).lean();
-  if (!profile) return fail(res, 404, 'No HCC credential matches this ID. Check the ID and try again.');
+  // Current students are not on the public registry until they graduate.
+  if (!profile || profile.enrolled) return fail(res, 404, 'No HCC credential matches this ID. Check the ID and try again.');
   // Holder name and qualification are shown even for unlisted alumni: verifying a
   // certificate someone presented is the purpose of the registry.
   res.json({
@@ -265,7 +259,7 @@ router.get('/verify/:credentialId', verifyLimit, asyncHandler(async (req, res) =
 router.get('/verify/:credentialId/certificate', verifyLimit, asyncHandler(async (req, res) => {
   const credential = await Credential.findOne({ credentialId: String(req.params.credentialId).trim().toUpperCase(), status: 'verified' }).lean();
   if (!credential) return fail(res, 404, 'No verified credential matches this ID.');
-  return sendGeneratedCertificate(res, credential, { disposition: req.query.download ? 'attachment' : 'inline' });
+  return sendGeneratedCertificate(res, credential, { disposition: req.query.download ? 'attachment' : 'inline', publicOnly: true });
 }));
 
 // =====================================================================
