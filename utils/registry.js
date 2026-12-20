@@ -142,57 +142,161 @@ const sendClaimCodeEmail = async (profile, code) => {
 
 // ---- Live mode: build registry profiles from the school's alumni records. ----
 
-// Groups each person's alumni records (one per course) into one profile, matching on
-// national ID, then email, then admission number. Existing registry edits are kept.
-const syncFromAlumni = async ({ Alumni, AlumniProfile, Credential }) => {
-  const records = await Alumni.find().sort({ graduationDate: 1 }).lean();
-  const summary = { alumniRecords: records.length, profilesCreated: 0, profilesUpdated: 0, credentialsCreated: 0, skipped: 0 };
+// The masterlist uses "-" (and similar) for unknown values; treat those as empty.
+const realValue = (value) => {
+  const text = value == null ? '' : String(value).trim();
+  return /^[\s\-–—_.]*$|^(n\/?a|none|null|nil|undefined)$/i.test(text) ? null : text;
+};
 
-  for (const record of records) {
-    if (await Credential.exists({ sourceAlumniId: record._id })) { summary.skipped += 1; continue; }
+// Graduates from the admission flow passed; masterlist imports carry their sheet result.
+const isPassing = (record) => record.recordOrigin !== 'masterlist' || /^pass/i.test(record.importSource?.result || '');
 
-    const email = record.email ? String(record.email).trim().toLowerCase() : null;
-    const nationalId = record.nationalId ? String(record.nationalId).trim() : null;
-    const matchers = [
-      nationalId && { nationalId },
-      email && { email },
-      { admissionNumbers: record.admissionNumber }
-    ].filter(Boolean);
+// "WSET Level 2 Award in Wines (On-site)" -> "WSET Level 2 Award in Wines": the award is the same either way.
+const qualificationName = (courseName) => String(courseName || '').replace(/\s*\((online|on-site)\)\s*$/i, '').trim();
 
-    let profile = await AlumniProfile.findOne({ $or: matchers });
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+// WSET on-site exams sit on the last day of the cohort. Masterlist cohorts look like
+// "WSET LEVEL 2 ON-SITE: 6th - 7th Mar" (year from the sheet) or
+// "May Cohort L2WI - 20/05/2026 - 22/05/2026".
+const examDateFromCohort = (source) => {
+  const cohort = String(source?.cohort || '');
+  const numeric = [...cohort.matchAll(/(\d{1,2})\/(\d{1,2})\/(\d{4})/g)].pop();
+  if (numeric) return new Date(Date.UTC(Number(numeric[3]), Number(numeric[2]) - 1, Number(numeric[1])));
+  const dates = cohort.includes(':') ? cohort.slice(cohort.indexOf(':') + 1) : cohort;
+  const year = Number(source?.sheet) || (source?.startDate ? new Date(source.startDate).getUTCFullYear() : null);
+  const month = [...dates.toLowerCase().matchAll(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/g)].pop();
+  const days = [...dates.matchAll(/\b(\d{1,2})(?:st|nd|rd|th)?\b/g)].map(match => Number(match[1])).filter(day => day >= 1 && day <= 31);
+  if (year && month && days.length) return new Date(Date.UTC(year, MONTHS.indexOf(month[1]), days.pop()));
+  return source?.startDate ? new Date(source.startDate) : undefined;
+};
+
+const examDateFor = (record) => record.recordOrigin === 'masterlist'
+  ? examDateFromCohort(record.importSource)
+  : (record.graduationDate ? new Date(record.graduationDate) : undefined);
+
+const nameKey = (record) => `${record.firstName} ${record.lastName}`.toLowerCase().replace(/\s+/g, ' ').trim();
+const nameParts = (record) => new Set(nameKey(record).split(' ').filter(part => part.length > 1));
+
+// Day number of a date of birth. Masterlist re-entries of the same person sometimes
+// differ by a day (typing slips), so matches allow one day either way.
+const birthDay = (value) => {
+  const time = value ? new Date(value).getTime() : NaN;
+  return Number.isNaN(time) ? null : Math.round(time / 86400000);
+};
+
+// Groups course records into people. Same email counts only when the names share a
+// part (guards against shared family or office addresses); otherwise same full name
+// plus the same phone or date of birth.
+const groupPeople = (records) => {
+  const people = [];
+  const byEmail = new Map();
+  const byNamePhone = new Map();
+  const byNameBirth = new Map();
+  const sorted = [...records].sort((a, b) => (examDateFor(a)?.getTime() || 0) - (examDateFor(b)?.getTime() || 0));
+  for (const record of sorted) {
+    const email = realValue(record.email)?.toLowerCase();
+    const validEmail = email && email.includes('@') ? email : null;
+    const phone = realValue(record.phoneNumber);
+    const phoneDigits = phone ? phone.replace(/\D/g, '').slice(-9) : null;
+    const namePhone = phoneDigits && phoneDigits.length === 9 ? `${nameKey(record)}|${phoneDigits}` : null;
+
+    let person = validEmail ? byEmail.get(validEmail) : null;
+    if (person && ![...nameParts(record)].some(part => person.nameParts.has(part))) person = null;
+    const born = birthDay(record.dateOfBirth);
+    if (!person && namePhone) person = byNamePhone.get(namePhone) || null;
+    if (!person && born !== null) {
+      for (const day of [born, born - 1, born + 1]) {
+        person = byNameBirth.get(`${nameKey(record)}|${day}`) || null;
+        if (person) break;
+      }
+    }
+    if (!person) {
+      person = { records: [], email: null, phone: null, nameParts: new Set() };
+      people.push(person);
+    }
+    person.records.push(record);
+    nameParts(record).forEach(part => person.nameParts.add(part));
+    if (validEmail) { person.email = person.email || validEmail; if (!byEmail.has(validEmail)) byEmail.set(validEmail, person); }
+    if (phone) person.phone = phone;
+    if (namePhone) byNamePhone.set(namePhone, person);
+    if (born !== null) byNameBirth.set(`${nameKey(record)}|${born}`, person);
+  }
+  return people;
+};
+
+// Builds registry profiles from the school's alumni records: one profile per person,
+// one pending credential per passed course. Safe to re-run; existing edits are kept.
+const syncFromAlumni = async ({ Alumni, AlumniProfile, Credential, dryRun = false }) => {
+  const records = await Alumni.find().lean();
+  const summary = { dryRun, alumniRecords: records.length, notPassed: 0, people: 0, profilesCreated: 0, profilesUpdated: 0, credentialsCreated: 0, skipped: 0 };
+
+  const passing = records.filter(isPassing);
+  summary.notPassed = records.length - passing.length;
+  const people = groupPeople(passing);
+  summary.people = people.length;
+
+  for (const person of people) {
+    const pending = [];
+    for (const record of person.records) {
+      if (await Credential.exists({ sourceAlumniId: record._id })) summary.skipped += 1;
+      else pending.push(record);
+    }
+    if (!pending.length) continue;
+
+    const ids = person.records.map(record => record._id);
+    const admissionNumbers = person.records.map(record => record.admissionNumber).filter(Boolean);
+    let profile = await AlumniProfile.findOne({ $or: [
+      { sourceAlumniIds: { $in: ids } },
+      { admissionNumbers: { $in: admissionNumbers } },
+      ...(person.email ? [{ email: person.email }] : [])
+    ] });
+    const latest = person.records[person.records.length - 1];
     if (!profile) {
+      const employer = realValue(latest.importSource?.company);
       profile = new AlumniProfile({
         profileNumber: await newProfileNumber(AlumniProfile),
-        firstName: record.firstName,
-        lastName: record.lastName,
-        gender: record.gender,
-        nationalId: nationalId || undefined,
-        email: email || undefined,
-        phoneNumber: record.phoneNumber,
-        location: { country: record.nationality && !/kenya/i.test(record.nationality) ? record.nationality : 'Kenya' }
+        firstName: String(latest.firstName).trim(),
+        lastName: String(latest.lastName).trim(),
+        gender: realValue(latest.gender) || undefined,
+        nationalId: realValue(latest.nationalId) || undefined,
+        email: person.email || undefined,
+        phoneNumber: person.phone || undefined,
+        location: { country: latest.nationality && !/kenya/i.test(latest.nationality) && realValue(latest.nationality) ? latest.nationality : 'Kenya' },
+        employment: employer ? { employer, updatedAt: new Date() } : undefined
       });
       summary.profilesCreated += 1;
     } else {
       summary.profilesUpdated += 1;
     }
-    if (!profile.admissionNumbers.includes(record.admissionNumber)) profile.admissionNumbers.push(record.admissionNumber);
-    if (!profile.sourceAlumniIds.some(id => String(id) === String(record._id))) profile.sourceAlumniIds.push(record._id);
+    for (const record of person.records) {
+      if (record.admissionNumber && !profile.admissionNumbers.includes(record.admissionNumber)) profile.admissionNumbers.push(record.admissionNumber);
+      if (!profile.sourceAlumniIds.some(id => String(id) === String(record._id))) profile.sourceAlumniIds.push(record._id);
+    }
+    if (dryRun) continue;
     await profile.save();
 
-    const completedOn = record.graduationDate || undefined;
-    await Credential.create({
-      credentialId: await newCredentialId(Credential, completedOn ? new Date(completedOn).getFullYear() : undefined),
-      profile: profile._id,
-      qualification: record.courseName,
-      courseName: record.courseName,
-      admissionNumber: record.admissionNumber,
-      sourceAlumniId: record._id,
-      exams: (record.exams || []).filter(exam => exam?.name).map(exam => ({ name: exam.name })),
-      completedOn,
-      status: 'pending'
-    });
-    summary.credentialsCreated += 1;
+    for (const record of pending) {
+      const examDate = examDateFor(record);
+      const result = realValue(record.importSource?.result);
+      const exams = record.recordOrigin === 'masterlist'
+        ? [{ name: 'WSET examination', date: examDate, result: result || undefined }]
+        : (record.exams || []).filter(exam => exam?.name).map(exam => ({ name: exam.name }));
+      await Credential.create({
+        credentialId: await newCredentialId(Credential, examDate ? examDate.getUTCFullYear() : undefined),
+        profile: profile._id,
+        qualification: qualificationName(record.courseName),
+        courseName: record.courseName,
+        admissionNumber: record.admissionNumber,
+        sourceAlumniId: record._id,
+        exams,
+        completedOn: examDate,
+        status: 'pending'
+      });
+      summary.credentialsCreated += 1;
+    }
   }
+  if (dryRun) summary.credentialsCreated = people.reduce((total, person) => total + person.records.length, 0) - summary.skipped;
   return summary;
 };
 
@@ -211,5 +315,10 @@ module.exports = {
   rateLimit,
   registryUploadDir,
   sendClaimCodeEmail,
-  syncFromAlumni
+  syncFromAlumni,
+  // Exported for the import preview script.
+  examDateFromCohort,
+  groupPeople,
+  isPassing,
+  qualificationName
 };

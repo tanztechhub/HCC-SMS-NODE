@@ -533,7 +533,10 @@ const verifyCredential = async (credential, verifiedBy) => {
 };
 
 router.post('/admin/credentials/bulk-verify', requireAdmin, asyncHandler(async (req, res) => {
-  const ids = (Array.isArray(req.body.ids) ? req.body.ids : []).filter(isObjectId).slice(0, 500);
+  // allPending verifies every qualification awaiting verification (used after an import).
+  const ids = req.body.allPending === true
+    ? await Credential.distinct('_id', { status: 'pending' })
+    : (Array.isArray(req.body.ids) ? req.body.ids : []).filter(isObjectId).slice(0, 500);
   const verifiedBy = await adminName(req);
   const credentials = await Credential.find({ _id: { $in: ids }, status: 'pending' });
   for (const credential of credentials) await verifyCredential(credential, verifiedBy);

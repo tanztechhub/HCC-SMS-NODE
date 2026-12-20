@@ -1,6 +1,7 @@
-// Usage: node scripts/registry.cjs seed-demo | sync-live
+// Usage: node scripts/registry.cjs seed-demo | sync-live [--dry-run]
 //   seed-demo  Replace the demo registry with fictional alumni (demo mode only).
 //   sync-live  Build registry profiles from the school's alumni records (live mode only).
+//              --dry-run reports what would be imported without writing anything.
 require('dotenv').config({ path: require('node:path').join(__dirname, '..', '.env'), quiet: true });
 const { connectHccSmsDB, getHccSmsDB, getRegistryMode } = require('../config/db');
 
@@ -14,7 +15,8 @@ async function main() {
   await connectHccSmsDB();
   const AlumniProfile = require('../models/alumniProfile');
   const Credential = require('../models/credential');
-  await Promise.all([AlumniProfile.syncIndexes(), Credential.syncIndexes()]);
+  const dryRun = process.argv.includes('--dry-run');
+  if (!dryRun) await Promise.all([AlumniProfile.syncIndexes(), Credential.syncIndexes()]);
 
   if (command === 'seed-demo') {
     const { seedDemoRegistry } = require('../utils/registryDemoSeed');
@@ -23,7 +25,8 @@ async function main() {
   } else {
     const Alumni = require('../models/alumni');
     const { syncFromAlumni } = require('../utils/registry');
-    console.log(await syncFromAlumni({ Alumni, AlumniProfile, Credential }));
+    console.log(`Database: ${AlumniProfile.db.name}${dryRun ? ' (dry run, nothing written)' : ''}`);
+    console.log(await syncFromAlumni({ Alumni, AlumniProfile, Credential, dryRun }));
   }
 }
 
