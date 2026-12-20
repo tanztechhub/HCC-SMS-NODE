@@ -273,6 +273,8 @@ const syncFromAlumni = async ({ Alumni, AlumniProfile, Credential, dryRun = fals
     } else {
       summary.profilesUpdated += 1;
     }
+    // Graduated: a profile created while they were a student now joins the directory.
+    profile.enrolled = false;
     for (const record of person.records) {
       if (record.admissionNumber && !profile.admissionNumbers.includes(record.admissionNumber)) profile.admissionNumbers.push(record.admissionNumber);
       if (!profile.sourceAlumniIds.some(id => String(id) === String(record._id))) profile.sourceAlumniIds.push(record._id);
@@ -281,6 +283,16 @@ const syncFromAlumni = async ({ Alumni, AlumniProfile, Credential, dryRun = fals
     await profile.save();
 
     for (const record of pending) {
+      // Certificate already issued while they were a student: link it, don't duplicate it.
+      const issued = profile._id && await Credential.findOne({
+        profile: profile._id, admissionNumber: record.admissionNumber, sourceStudentId: { $exists: true }, sourceAlumniId: { $exists: false }
+      });
+      if (issued) {
+        issued.sourceAlumniId = record._id;
+        await issued.save();
+        summary.credentialsLinked = (summary.credentialsLinked || 0) + 1;
+        continue;
+      }
       const examDate = examDateFor(record);
       const result = realValue(record.importSource?.result);
       const exams = record.recordOrigin === 'masterlist'
@@ -320,7 +332,9 @@ module.exports = {
   publicCredential,
   publicProfile,
   publicSiteUrl,
+  qualificationName,
   rateLimit,
+  realValue,
   registryUploadDir,
   sendClaimCodeEmail,
   syncFromAlumni,

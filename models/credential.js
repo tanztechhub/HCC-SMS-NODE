@@ -13,6 +13,8 @@ const CredentialSchema = new mongoose.Schema({
   level: { type: String, trim: true },
   admissionNumber: { type: String, trim: true },
   sourceAlumniId: { type: mongoose.Schema.Types.ObjectId },
+  // Issued to a current student when their results passed (see utils/registryStudents.js).
+  sourceStudentId: { type: mongoose.Schema.Types.ObjectId },
   exams: [{
     name: { type: String, trim: true },
     date: Date,
@@ -29,6 +31,7 @@ const CredentialSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 CredentialSchema.index({ sourceAlumniId: 1 }, { unique: true, partialFilterExpression: { sourceAlumniId: { $exists: true } } });
+CredentialSchema.index({ sourceStudentId: 1 }, { unique: true, partialFilterExpression: { sourceStudentId: { $exists: true } } });
 CredentialSchema.index({ qualification: 1 });
 
 module.exports = registryConnection.models.Credential || registryConnection.model('Credential', CredentialSchema);

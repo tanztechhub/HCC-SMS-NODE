@@ -19,6 +19,7 @@ const {
 const { DEMO_PASSWORD, seedDemoRegistry } = require('../utils/registryDemoSeed');
 const certificates = require('../utils/certificates');
 const { syncGraduates } = require('../utils/registryGraduates');
+const { issueForAllStudents } = require('../utils/registryStudents');
 
 const router = express.Router();
 
@@ -59,9 +60,10 @@ const signAlumniToken = (profile) => jwt.sign(
 const findByIdentifier = (identifier) => {
   const value = clean(identifier, 120);
   if (!value) return null;
-  return AlumniProfile.findOne(value.includes('@')
-    ? { email: value.toLowerCase() }
-    : { admissionNumbers: new RegExp(`^${escapeRegex(value)}$`, 'i') });
+  return AlumniProfile.findOne({
+    enrolled: { $ne: true },
+    ...(value.includes('@') ? { email: value.toLowerCase() } : { admissionNumbers: new RegExp(`^${escapeRegex(value)}$`, 'i') })
+  });
 };
 
 // Draws the certificate from the template for this qualification. Anything not yet
@@ -164,7 +166,7 @@ const searchLimit = rateLimit({ windowMs: 60 * 1000, max: 120, keyPrefix: 'regis
 const verifyLimit = rateLimit({ windowMs: 60 * 1000, max: 60, keyPrefix: 'registry-verify' });
 
 router.get('/config', searchLimit, asyncHandler(async (req, res) => {
-  const listedIds = await AlumniProfile.distinct('_id', { 'visibility.listed': { $ne: false } });
+  const listedIds = await AlumniProfile.distinct('_id', { 'visibility.listed': { $ne: false }, enrolled: { $ne: true } });
   const [qualifications, counties] = await Promise.all([
     Credential.distinct('qualification', { status: 'verified', profile: { $in: listedIds } }),
     AlumniProfile.distinct('location.county', { _id: { $in: listedIds }, 'visibility.showLocation': { $ne: false } })
@@ -193,7 +195,7 @@ router.get('/search', searchLimit, asyncHandler(async (req, res) => {
   if (qualification) credentialFilter.qualification = qualification;
   const profileIds = await Credential.distinct('profile', credentialFilter);
 
-  const filter = { _id: { $in: profileIds }, 'visibility.listed': { $ne: false } };
+  const filter = { _id: { $in: profileIds }, 'visibility.listed': { $ne: false }, enrolled: { $ne: true } };
   const and = [];
   // Alumni who hide their location must never be matched by a location search.
   if (county || town) filter['visibility.showLocation'] = { $ne: false };
@@ -231,7 +233,7 @@ router.get('/search', searchLimit, asyncHandler(async (req, res) => {
 }));
 
 router.get('/profiles/:profileNumber', searchLimit, asyncHandler(async (req, res) => {
-  const profile = await AlumniProfile.findOne({ profileNumber: String(req.params.profileNumber).toUpperCase(), 'visibility.listed': { $ne: false } }).lean();
+  const profile = await AlumniProfile.findOne({ profileNumber: String(req.params.profileNumber).toUpperCase(), 'visibility.listed': { $ne: false }, enrolled: { $ne: true } }).lean();
   const credentials = profile ? await Credential.find({ profile: profile._id, status: 'verified' }).sort({ completedOn: -1 }).lean() : [];
   if (!profile || credentials.length === 0) return fail(res, 404, 'This alumni profile is not available.');
   res.json({ success: true, data: publicProfile(profile, credentials, { withContact: true }), mode: getRegistryMode() });
@@ -251,7 +253,7 @@ router.get('/verify/:credentialId', verifyLimit, asyncHandler(async (req, res) =
       holder: {
         firstName: profile.firstName,
         lastName: profile.lastName,
-        profileNumber: profile.visibility?.listed === false ? null : profile.profileNumber
+        profileNumber: profile.visibility?.listed === false || profile.enrolled ? null : profile.profileNumber
       },
       revokedReason: credential.status === 'revoked' ? credential.revokedReason : undefined
     },
@@ -370,19 +372,22 @@ const adminProfile = (profile) => {
 router.get('/admin/overview', requireAdmin, asyncHandler(async (req, res) => {
   // Picks up any graduation whose registry step failed (no-op if run recently).
   await syncGraduates().catch(error => console.error(`Alumni registry catch-up failed: ${error.message}`));
-  const [profiles, listed, claimed, statusCounts, certificatesAvailable] = await Promise.all([
-    AlumniProfile.countDocuments(),
+  await issueForAllStudents().catch(error => console.error(`Student certificate catch-up failed: ${error.message}`));
+  const alumniOnly = { enrolled: { $ne: true } };
+  const [profiles, listed, claimed, statusCounts, certificatesAvailable, studentsCertified] = await Promise.all([
+    AlumniProfile.countDocuments(alumniOnly),
     // Same rule as the public search: listed, with at least one verified qualification.
     Credential.distinct('profile', { status: 'verified' })
-      .then(ids => AlumniProfile.countDocuments({ _id: { $in: ids }, 'visibility.listed': { $ne: false } })),
-    AlumniProfile.countDocuments({ 'account.claimedAt': { $exists: true } }),
+      .then(ids => AlumniProfile.countDocuments({ ...alumniOnly, _id: { $in: ids }, 'visibility.listed': { $ne: false } })),
+    AlumniProfile.countDocuments({ ...alumniOnly, 'account.claimedAt': { $exists: true } }),
     Credential.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
     CertificateTemplate.find({ active: true }).select('qualifications isDefault').lean().then(templates => {
       if (!templates.length) return 0;
       const filter = { status: 'verified' };
       if (!templates.some(template => template.isDefault)) filter.qualification = { $in: templates.flatMap(template => template.qualifications || []) };
       return Credential.countDocuments(filter);
-    })
+    }),
+    AlumniProfile.countDocuments({ enrolled: true })
   ]);
   const credentials = Object.fromEntries(['pending', 'verified', 'revoked'].map(status => [status, statusCounts.find(row => row._id === status)?.count || 0]));
   res.json({
@@ -393,7 +398,7 @@ router.get('/admin/overview', requireAdmin, asyncHandler(async (req, res) => {
       siteUrl: publicSiteUrl(),
       demoPassword: isDemo() ? DEMO_PASSWORD : undefined,
       alumniRecords: await Alumni.countDocuments(),
-      profiles, listed, claimed, certificates: certificatesAvailable, credentials
+      profiles, listed, claimed, certificates: certificatesAvailable, studentsCertified, credentials
     }
   });
 }));
@@ -408,7 +413,8 @@ router.get('/admin/qualifications', requireAdmin, asyncHandler(async (req, res) 
 router.get('/admin/profiles', requireAdmin, asyncHandler(async (req, res) => {
   const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
   const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 25));
-  const filter = {};
+  // Current students who already hold a certificate are listed only when asked for.
+  const filter = { enrolled: req.query.filter === 'students' ? true : { $ne: true } };
   const q = clean(req.query.q, 80);
   if (q) {
     const pattern = new RegExp(escapeRegex(q), 'i');

@@ -45,6 +45,9 @@ const AlumniProfileSchema = new mongoose.Schema({
     attempts: { type: Number, default: 0 },
     issuedBy: String
   },
+  // Still a student: issued a certificate on passing, but kept out of the public
+  // directory and alumni accounts until they graduate.
+  enrolled: { type: Boolean, default: false },
   isDemo: { type: Boolean, default: false }
 }, { timestamps: true });
 

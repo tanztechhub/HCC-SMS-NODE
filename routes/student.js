@@ -11,6 +11,10 @@ const Exam = require('../models/exam');
 const multer = require('multer');
 const Alumni = require('../models/alumni');
 const { syncGraduates } = require('../utils/registryGraduates');
+const { issueStudentCertificate } = require('../utils/registryStudents');
+// Results changed: issue (or withdraw) the certificate. Never fails the results save itself.
+const refreshCertificate = (student) => issueStudentCertificate(student)
+  .catch(error => console.error(`Certificate update failed for ${student.admissionNumber}: ${error.message}`));
 const Receipt = require('../models/receipt');
 const { deleteFromCloudinary, uploadBufferToCloudinary } = require('../utils/cloudinaryTenant');
 const { sendAdmissionLetterShareEmail } = require('../utils/emailService');
@@ -463,6 +467,7 @@ router.post('/:admissionNumber/submit-exam', asyncHandler(async (req, res) => {
     }
 
     await student.save();
+    await refreshCertificate(student);
 
     res.json({
       success: true,
@@ -720,6 +725,15 @@ router.post('/admission-letter/:admissionNumber/share/email', asyncHandler(async
 }));
 
 // Get student by admission number
+router.get('/:admissionNumber/certificate', asyncHandler(async (req, res) => {
+  const student = await Student.findOne({ admissionNumber: decodeURIComponent(req.params.admissionNumber) });
+  if (!student) return res.status(404).json({ success: false, message: "Student not found" });
+  const credential = await issueStudentCertificate(student);
+  if (!credential || credential.status !== 'verified') return res.json({ success: true, data: null });
+  const { publicCredential } = require('../utils/registry');
+  res.json({ success: true, data: publicCredential(credential) });
+}));
+
 router.get('/:admissionNumber', asyncHandler(async (req, res) => {
   try {
     const admissionNumber = decodeURIComponent(req.params.admissionNumber); // Decode it
@@ -1075,6 +1089,7 @@ router.put("/:studentId/grades", async (req, res) => {
 
     // Save student
     await student.save()
+    await refreshCertificate(student)
 
     res.json({ success: true, message: "Grades updated successfully" })
   } catch (error) {
@@ -1200,6 +1215,7 @@ router.put('/:studentId/examResponses/:responseId/mark', asyncHandler(async (req
 
     // Save student
     await student.save();
+    await refreshCertificate(student);
 
     res.json({ success: true, message: 'Marks saved and student exam score updated', data: response });
   } catch (error) {

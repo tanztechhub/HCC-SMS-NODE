@@ -28,6 +28,25 @@ API routes live in `routes/registry.js`, mounted at `/hcc-sms/registry`.
 
 ## Certificates
 
+### When a certificate is issued (live mode)
+
+1. **Results pass.** Once every exam of a current student has a passing score (at least half
+   its weight, with 0 counting as not entered), `utils/registryStudents.js` issues a
+   **verified** credential (`sourceStudentId`, verified by "Exam results"). It runs after every
+   results save (`PUT /students/:id/grades`, exam submission, tutor marking) and when the student
+   opens their dashboard (`GET /students/:admissionNumber/certificate`). The student downloads the
+   PDF from Exams on their dashboard, and the QR or verify page works straight away. Their profile
+   is `enrolled: true`: it is kept out of the public directory, alumni sign-in and the admin
+   Alumni list. Admins can see these students with the "Current students with a certificate"
+   filter. If results are later lowered below the pass mark, the credential is revoked
+   automatically, and it is reinstated if they pass again.
+2. **Graduation.** The graduation sync links that same credential to the new alumni record
+   instead of creating a second one, and clears `enrolled`, so the graduate appears in the
+   public registry.
+
+Opening the admin Alumni page also sweeps all students (at most every 5 minutes), to issue
+certificates for results entered before this existed.
+
 Certificates are only ever generated from **certificate designs** (`CertificateTemplate`, in
 `models/certificateTemplate.js`). There is no upload for individual qualifications. An admin
 uploads a blank certificate as PNG or JPG once, under **Certificate designs** on the admin screen.
