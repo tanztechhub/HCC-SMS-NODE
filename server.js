@@ -1,4 +1,6 @@
-require('dotenv').config({ path: require('node:path').join(__dirname, '.env') });
+// override: pm2 keeps a snapshot of the environment from the first start, so without
+// it later edits to .env (e.g. adding email credentials) would be silently ignored.
+require('dotenv').config({ path: require('node:path').join(__dirname, '.env'), override: true });
 const http = require('node:http');
 const { connectHccSmsDB, getHccSmsDB } = require('./config/db');
 const { createApp } = require('./app');
