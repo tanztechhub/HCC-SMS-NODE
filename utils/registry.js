@@ -426,6 +426,11 @@ const syncFromAlumni = async ({ Alumni, AlumniProfile, Credential, dryRun = fals
       });
       if (issued) {
         issued.sourceAlumniId = record._id;
+        // Held back for fees or library items: graduating means those were cleared.
+        if (verifiedBy && issued.withheldReason) {
+          const now = new Date();
+          issued.set({ status: 'verified', withheldReason: undefined, awardedOn: now, verifiedAt: now, verifiedBy });
+        }
         await issued.save();
         summary.credentialsLinked = (summary.credentialsLinked || 0) + 1;
         continue;

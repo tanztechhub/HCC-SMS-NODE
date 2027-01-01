@@ -3,6 +3,7 @@ const asyncHandler = require("express-async-handler");
 const multer = require("multer");
 const Inventory = require("../models/inventory");
 const Student = require("../models/student")
+const { refreshStudentCertificate } = require('../utils/registryStudents');
 const updateOverdueFees = require("../middleware/updateOverdueFees");
 const { deleteFromCloudinary, uploadBufferToCloudinary } = require('../utils/cloudinaryTenant');
 const router = express.Router();
@@ -159,6 +160,7 @@ router.post('/borrow', asyncHandler(async (req, res) => {
     });
 
     await student.save();
+    await refreshStudentCertificate(student);
     await inventoryItem.save();
 
     res.json({ success: true, message: "Book borrowed successfully." });
@@ -230,6 +232,7 @@ router.post('/return', asyncHandler(async (req, res) => {
     }
 
     await student.save();
+    await refreshStudentCertificate(student);
     await inventoryItem.save();
 
     res.json({ success: true, message: "Book returned successfully." });
@@ -309,6 +312,7 @@ router.post('/bookfee', asyncHandler(async (req, res) => {
 
     // Save both documents
     await student.save();
+    await refreshStudentCertificate(student);
     await inventoryItem.save();
 
     res.json({ 

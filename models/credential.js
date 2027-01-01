@@ -27,6 +27,9 @@ const CredentialSchema = new mongoose.Schema({
   verifiedBy: String,
   revokedAt: Date,
   revokedReason: String,
+  // A student who passed but has not finished their fees or library obligations: the
+  // certificate waits as pending until they do (utils/registryStudents.js). Admin-only.
+  withheldReason: String,
   isDemo: { type: Boolean, default: false }
 }, { timestamps: true });
 

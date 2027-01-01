@@ -11,11 +11,8 @@ const Exam = require('../models/exam');
 const multer = require('multer');
 const Alumni = require('../models/alumni');
 const { syncGraduates } = require('../utils/registryGraduates');
-const { issueStudentCertificate } = require('../utils/registryStudents');
+const { issueStudentCertificate, refreshStudentCertificate: refreshCertificate } = require('../utils/registryStudents');
 const protect = require('../middleware/auth');
-// Results changed: issue (or withdraw) the certificate. Never fails the results save itself.
-const refreshCertificate = (student) => issueStudentCertificate(student)
-  .catch(error => console.error(`Certificate update failed for ${student.admissionNumber}: ${error.message}`));
 const Receipt = require('../models/receipt');
 const { deleteFromCloudinary, uploadBufferToCloudinary } = require('../utils/cloudinaryTenant');
 const { sendAdmissionLetterShareEmail } = require('../utils/emailService');
@@ -741,7 +738,11 @@ router.get('/:admissionNumber/certificate', protect, asyncHandler(async (req, re
   const student = await findSignedInStudent(req, res);
   if (!student) return;
   const credential = await issueStudentCertificate(student);
-  if (!credential || credential.status !== 'verified') return res.json({ success: true, data: null });
+  if (!credential || credential.status !== 'verified') {
+    // Passed but fees or library items outstanding: tell the student what is left to clear.
+    const { outstandingRequirements, studentPassed } = require('../utils/registryStudents');
+    return res.json({ success: true, data: null, outstanding: studentPassed(student) ? outstandingRequirements(student) : [] });
+  }
   const CertificateTemplate = require('../models/certificateTemplate');
   const { refreshCoverage } = require('../utils/certificates');
   const { publicCredential } = require('../utils/registry');
@@ -899,6 +900,8 @@ router.put('/:admissionNumber/update', upload.single('profileImage'), asyncHandl
 
     await session.commitTransaction();
     session.endSession();
+    // The course (so the fee and exams) may have changed.
+    if (updatedStudent) await refreshCertificate(updatedStudent);
 
     res.json({
       success: true,
@@ -986,6 +989,7 @@ router.put('/:id/fee', asyncHandler(async (req, res) => {
 
     student.upfrontFee = newAmount;
     await student.save();
+    await refreshCertificate(student);
 
     // Every payment is a receipt, generated automatically here so the admin
     // never has to re-enter the same details in the Receipts tab. Decreases

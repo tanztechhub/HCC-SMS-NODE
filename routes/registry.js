@@ -423,6 +423,9 @@ router.get('/admin/overview', requireAdmin, asyncHandler(async (req, res) => {
     AlumniProfile.countDocuments({ enrolled: true })
   ]);
   const credentials = Object.fromEntries(['pending', 'verified', 'revoked'].map(status => [status, statusCounts.find(row => row._id === status)?.count || 0]));
+  // Held back for fees or library items: pending, but not for an admin to verify.
+  credentials.withheld = await Credential.countDocuments({ withheldReason: { $exists: true } });
+  credentials.pending -= credentials.withheld;
   res.json({
     success: true,
     data: {
@@ -640,11 +643,14 @@ const verifyCredential = async (credential, verifiedBy) => {
 
 router.post('/admin/credentials/bulk-verify', requireAdmin, asyncHandler(async (req, res) => {
   // allPending verifies every qualification awaiting verification (used after an import).
+  // Certificates held back for unpaid fees or library items are issued automatically once
+  // those are cleared, never by bulk verification.
+  const awaiting = { status: 'pending', withheldReason: { $exists: false } };
   const ids = req.body.allPending === true
-    ? await Credential.distinct('_id', { status: 'pending' })
+    ? await Credential.distinct('_id', awaiting)
     : (Array.isArray(req.body.ids) ? req.body.ids : []).filter(isObjectId).slice(0, 500);
   const verifiedBy = await adminName(req);
-  const credentials = await Credential.find({ _id: { $in: ids }, status: 'pending' });
+  const credentials = await Credential.find({ _id: { $in: ids }, ...awaiting });
   for (const credential of credentials) await verifyCredential(credential, verifiedBy);
   res.json({ success: true, message: `${credentials.length} qualification(s) verified.`, data: { verified: credentials.length } });
 }));
@@ -652,6 +658,9 @@ router.post('/admin/credentials/bulk-verify', requireAdmin, asyncHandler(async (
 router.post('/admin/credentials/:id/verify', requireAdmin, asyncHandler(async (req, res) => {
   const credential = isObjectId(req.params.id) ? await Credential.findById(req.params.id) : null;
   if (!credential) return fail(res, 404, 'Credential not found.');
+  if (credential.withheldReason) {
+    return fail(res, 400, `This certificate is held back: ${credential.withheldReason} It is issued automatically once that is cleared.`);
+  }
   await verifyCredential(credential, await adminName(req));
   res.json({ success: true, message: 'Qualification verified and published.', data: credential });
 }));

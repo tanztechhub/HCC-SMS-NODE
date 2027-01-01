@@ -3,6 +3,7 @@ const asyncHandler = require('express-async-handler');
 const Staff = require('../models/staff');
 const Tutor = require('../models/tutors');
 const Student = require('../models/student');
+const { refreshStudentCertificate } = require('../utils/registryStudents');
 const FinancialRecords = require("../models/finance");
 
 const router = express.Router();
@@ -97,6 +98,8 @@ router.put('/:id/fee', asyncHandler(async (req, res) => {
     // Update current fee
     student.upfrontFee = newAmount;
     await student.save();
+    // Fees cleared (or reversed): the certificate follows.
+    await refreshStudentCertificate(student);
 
     res.json({
       success: true,

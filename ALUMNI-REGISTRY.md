@@ -30,16 +30,29 @@ API routes live in `routes/registry.js`, mounted at `/hcc-sms/registry`.
 
 ### When a certificate is issued (live mode)
 
-1. **Results pass.** Once every exam of a current student has a passing score (at least half
-   its weight, with 0 counting as not entered), `utils/registryStudents.js` issues a
-   **verified** credential (`sourceStudentId`, verified by "Exam results"). It runs after every
-   results save (`PUT /students/:id/grades`, exam submission, tutor marking) and when the student
-   opens their dashboard (`GET /students/:admissionNumber/certificate`). The student downloads the
-   PDF from Exams on their dashboard, and the QR or verify page works straight away. Their profile
-   is `enrolled: true`: it is kept out of the public directory, alumni sign-in and the admin
-   Alumni list. Admins can see these students with the "Current students with a certificate"
-   filter. If results are later lowered below the pass mark, the credential is revoked
-   automatically, and it is reinstated if they pass again.
+1. **Results pass and fees are paid.** A current student gets a certificate once they meet the
+   graduation screen's requirements:
+   - every exam has a passing score (at least half its weight; 0 counts as not entered)
+   - fees are paid to within Ksh 100 of the course fee (an overpayment does not hold it back)
+   - no borrowed library book is unreturned and no library fee is owed
+
+   `utils/registryStudents.js` then issues a **verified** credential (`sourceStudentId`, verified by
+   "Exam results"). It re-checks after every results save (`PUT /students/:id/grades`, exam
+   submission, tutor marking), fee update (student and finance routes), student or course edit, and
+   library borrow, return or fee. It also re-checks when the student opens their dashboard
+   (`GET /students/:admissionNumber/certificate`) and in the admin catch-up sweep. The student
+   downloads the PDF from Exams on their dashboard, and the QR or verify page works straight away.
+   Their profile is `enrolled: true`: it is kept out of the public directory, alumni sign-in and the
+   admin Alumni list. Admins can see these students with the "Current students with a certificate"
+   filter.
+
+   A student who has passed but still owes fees or library items sees what is left to clear on their
+   Exams page, and no certificate is issued. If an issued certificate stops qualifying (a payment is
+   reversed, a book is borrowed), it is **held back**: status `pending` with an admin-only
+   `withheldReason`. The verify page shows "awaiting verification" and never the reason. Held-back
+   certificates cannot be verified by hand or by "Verify all pending". They are awarded again
+   automatically, with the same credential ID and a new award date, once cleared. If results are
+   lowered below the pass mark, the credential is revoked, and it is reinstated if they pass again.
 2. **Graduation.** The graduation sync links that same credential to the new alumni record
    instead of creating a second one, and clears `enrolled`, so the graduate appears in the
    public registry.

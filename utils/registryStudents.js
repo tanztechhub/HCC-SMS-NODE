@@ -1,15 +1,30 @@
 const { getRegistryMode } = require('../config/db');
 const { findProfileFor, nameParts, newCredentialId, newProfileNumber, qualificationName, realValue } = require('./registry');
 
-// A student earns their certificate as soon as every exam has a passing result
-// (at least half its weight; a score of 0 counts as not yet entered, as on the
-// graduation screen). The credential is verified straight away, so the student can
-// download it and its QR code verifies, but their profile stays out of the public
-// directory (enrolled) until they graduate. Live mode only, like graduation sync.
+// A student earns their certificate once every exam has a passing result (at least half
+// its weight; a score of 0 counts as not yet entered, as on the graduation screen) and
+// they meet the graduation screen's other requirements: fees paid and library books
+// returned with no library fees owed. An overpayment does not hold it back. The
+// credential is verified straight away, so the student can download it and its QR code
+// verifies, but their profile stays out of the public directory (enrolled) until they
+// graduate. Live mode only, like graduation sync.
 const RESULTS_AMENDED = 'Exam results were amended below the pass mark.';
+// Same allowance as the graduation screen's fee check.
+const FEE_TOLERANCE = 100;
 
 const studentPassed = (student) => Array.isArray(student.exams) && student.exams.length > 0
   && student.exams.every(exam => exam.weight > 0 && exam.score > 0 && exam.score >= exam.weight / 2);
+
+// What the student still owes before the certificate is theirs (empty when nothing).
+const outstandingRequirements = (student) => {
+  const reasons = [];
+  const balance = (Number(student.courseFee) || 0) - (Number(student.upfrontFee) || 0);
+  if (balance > FEE_TOLERANCE) reasons.push(`Fee balance of Ksh ${balance.toLocaleString('en-KE')}.`);
+  const books = student.borrowedBooks || [];
+  if (books.some(book => book.returnDate == null)) reasons.push('A borrowed library book has not been returned.');
+  if (books.some(book => book.accruedFee > 0)) reasons.push('Library fees are owed.');
+  return reasons;
+};
 
 const findOrCreateProfile = async (AlumniProfile, student) => {
   const email = realValue(student.email)?.toLowerCase();
@@ -54,6 +69,22 @@ const issueStudentCertificate = async (student) => {
     return credential;
   }
 
+  // Passed, but fees or library items are outstanding: nothing is issued yet, and a
+  // certificate already issued waits as pending (the verify page shows "awaiting
+  // verification", never the reason) until they are cleared.
+  const outstanding = outstandingRequirements(student);
+  if (outstanding.length) {
+    const withheldReason = outstanding.join(' ');
+    const withdrawable = credential && (credential.status === 'verified'
+      || (credential.status === 'revoked' && credential.revokedReason === RESULTS_AMENDED)
+      || (credential.status === 'pending' && credential.withheldReason));
+    if (withdrawable && credential.withheldReason !== withheldReason) {
+      credential.set({ status: 'pending', withheldReason, revokedAt: undefined, revokedReason: undefined });
+      await credential.save();
+    }
+    return credential;
+  }
+
   const details = {
     qualification: qualificationName(student.courseName),
     courseName: student.courseName,
@@ -70,6 +101,11 @@ const issueStudentCertificate = async (student) => {
     // Withdrawn only because results dipped below the pass mark: reinstate it.
     if (credential.status === 'revoked' && credential.revokedReason === RESULTS_AMENDED) {
       credential.set({ status: 'verified', revokedAt: undefined, revokedReason: undefined });
+    }
+    // Held back until fees and library items were cleared: awarded now that they are.
+    if (credential.status === 'pending' && credential.withheldReason) {
+      const now = new Date();
+      credential.set({ status: 'verified', withheldReason: undefined, awardedOn: now, verifiedAt: now, verifiedBy: 'Exam results' });
     }
     await credential.save();
     return credential;
@@ -96,6 +132,11 @@ const issueStudentCertificate = async (student) => {
   }
 };
 
+// For routes that change what the certificate depends on (results, fees, course, library
+// items): issues, holds back or withdraws it to match. Never fails the save itself.
+const refreshStudentCertificate = (student) => issueStudentCertificate(student)
+  .catch(error => console.error(`Certificate update failed for ${student.admissionNumber}: ${error.message}`));
+
 // Catch-up for students whose results were entered before this existed, or whose
 // issue step failed. At most every few minutes; triggered from the admin Alumni page.
 const CATCH_UP_INTERVAL = 5 * 60 * 1000;
@@ -107,11 +148,11 @@ const issueForAllStudents = () => {
   if (Date.now() - lastSweep < CATCH_UP_INTERVAL) return Promise.resolve(null);
   sweeping = (async () => {
     const Student = require('../models/student');
-    const students = await Student.find().select('firstName lastName gender nationalId email phoneNumber admissionNumber courseName exams profileImage profilePicPublicId');
+    const students = await Student.find().select('firstName lastName gender nationalId email phoneNumber admissionNumber courseName exams courseFee upfrontFee borrowedBooks profileImage profilePicPublicId');
     for (const student of students) await issueStudentCertificate(student);
     lastSweep = Date.now();
   })().finally(() => { sweeping = null; });
   return sweeping;
 };
 
-module.exports = { issueForAllStudents, issueStudentCertificate, studentPassed };
+module.exports = { issueForAllStudents, issueStudentCertificate, outstandingRequirements, refreshStudentCertificate, studentPassed };
