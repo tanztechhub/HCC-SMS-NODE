@@ -7,6 +7,27 @@ const asyncHandler = require('express-async-handler');
 const mongoose = require('mongoose');
 const updateQuizStatuses = require('../middleware/updateQuizStatuses');
 
+// Submissions this long after a timed quiz's deadline still count, to cover the auto-submit's trip
+const SUBMIT_GRACE_MS = 30 * 1000;
+
+// Reads the tutor's time limit: empty means untimed, otherwise 10 seconds to 60 minutes.
+const parseTimeLimit = (value) => {
+  if (value === undefined) return { value: undefined };
+  if (value === null || value === '' || Number(value) === 0) return { value: null };
+  const seconds = Math.round(Number(value));
+  if (!Number.isFinite(seconds) || seconds < 10 || seconds > 3600) {
+    return { error: 'Time limit must be between 10 seconds and 60 minutes' };
+  }
+  return { value: seconds };
+};
+
+const findAttempt = (quiz, studentId) =>
+  (quiz.attempts || []).find(attempt => String(attempt.studentId) === String(studentId));
+
+// A timed attempt ends when its time is up or when the quiz closes, whichever comes first
+const attemptDeadline = (quiz, attempt) =>
+  new Date(Math.min(attempt.startedAt.getTime() + quiz.timeLimitSeconds * 1000, quiz.endDate.getTime()));
+
 // ✅ Middleware - runs before every request in this router
 router.use(asyncHandler(async (req, res, next) => {
   await updateQuizStatuses();
@@ -66,9 +87,14 @@ router.get('/groups', asyncHandler(async (req, res) => {
 // Update the create quiz route
 router.post('/', asyncHandler(async (req, res) => {
   try {
-    const { title, question, groupId, weight, startDate, endDate, additionalNotes } = req.body;
+    const { title, question, groupId, weight, startDate, endDate, additionalNotes, timeLimitSeconds } = req.body;
     const tutorId = req.headers.tutorid;
     const tutorName = req.headers.name;
+
+    const timeLimit = parseTimeLimit(timeLimitSeconds);
+    if (timeLimit.error) {
+      return res.status(400).json({ success: false, message: timeLimit.error });
+    }
 
 
     // Validate required fields
@@ -121,6 +147,7 @@ router.post('/', asyncHandler(async (req, res) => {
       startDate: start,
       endDate: end,
       additionalNotes: additionalNotes || '',
+      timeLimitSeconds: timeLimit.value ?? null,
       status: start <= new Date() ? 'active' : 'draft'
     });
 
@@ -146,7 +173,12 @@ router.put('/:id', asyncHandler(async (req, res) => {
   try {
     const quizId = req.params.id;
     const tutorId = req.headers.tutorid;
-    const { title, question, course, weight, startDate, endDate, additionalNotes, groupId } = req.body;
+    const { title, question, course, weight, startDate, endDate, additionalNotes, groupId, timeLimitSeconds } = req.body;
+
+    const timeLimit = parseTimeLimit(timeLimitSeconds);
+    if (timeLimit.error) {
+      return res.status(400).json({ success: false, message: timeLimit.error });
+    }
 
     const quiz = await Quiz.findOne({ _id: quizId, tutorId });
 
@@ -184,6 +216,8 @@ router.put('/:id', asyncHandler(async (req, res) => {
       if (startDate) quiz.startDate = new Date(startDate);
       if (endDate) quiz.endDate = new Date(endDate);
       if (additionalNotes !== undefined) quiz.additionalNotes = additionalNotes;
+      // Once a student has started the clock, the time limit stays as they were told
+      if (timeLimit.value !== undefined && quiz.attempts.length === 0) quiz.timeLimitSeconds = timeLimit.value;
 
       // Validate dates
       if (quiz.startDate >= quiz.endDate) {
@@ -327,8 +361,11 @@ router.get('/student/single', asyncHandler(async (req, res) => {
 
     // Map quizzes, attaching the student's response if exists
     // in /student/single route
+    const now = new Date();
     const quizzesWithStudentData = quizzes.map(quiz => {
       const studentResponse = quiz.responses.find(r => r.studentId.toString() === studentId);
+      const attempt = quiz.timeLimitSeconds ? findAttempt(quiz, studentId) : null;
+      const deadline = attempt ? attemptDeadline(quiz, attempt) : null;
 
       return {
         _id: quiz._id,
@@ -338,6 +375,11 @@ router.get('/student/single', asyncHandler(async (req, res) => {
         startDate: quiz.startDate,
         endDate: quiz.endDate,
         weight: quiz.weight,
+        timeLimitSeconds: quiz.timeLimitSeconds || null,
+        startedAt: attempt ? attempt.startedAt : null,
+        deadline,
+        // Opened, but the time ran out before anything was submitted
+        timedOut: Boolean(deadline && !studentResponse && now.getTime() > deadline.getTime() + SUBMIT_GRACE_MS),
         status: (() => {
           const now = new Date();
           if (now < quiz.startDate) return 'draft';
@@ -353,13 +395,11 @@ router.get('/student/single', asyncHandler(async (req, res) => {
       };
     });
 
-    res.json({ success: true, data: quizzesWithStudentData });
-
-
     res.json({
       success: true,
       message: 'Quizzes fetched successfully for student group',
-      data: quizzesWithStudentData
+      data: quizzesWithStudentData,
+      serverTime: now
     });
 
   } catch (error) {
@@ -374,6 +414,58 @@ router.get('/student/single', asyncHandler(async (req, res) => {
 
 
 
+// A student opens a timed quiz: their countdown starts now, or carries on if they opened it before
+router.post('/:quizId/start', asyncHandler(async (req, res) => {
+  try {
+    const { quizId } = req.params;
+    const { studentId } = req.body;
+
+    if (!mongoose.Types.ObjectId.isValid(quizId) || !mongoose.Types.ObjectId.isValid(studentId)) {
+      return res.status(400).json({ success: false, message: 'Invalid quiz or student.' });
+    }
+
+    const quiz = await Quiz.findById(quizId);
+    if (!quiz) {
+      return res.status(404).json({ success: false, message: 'Quiz not found' });
+    }
+
+    const now = new Date();
+    if (quiz.responses.some(response => String(response.studentId) === String(studentId))) {
+      return res.status(400).json({ success: false, message: 'You have already responded to this quiz.' });
+    }
+    if (!quiz.timeLimitSeconds) {
+      return res.json({ success: true, data: { timeLimitSeconds: null }, serverTime: now });
+    }
+
+    let attempt = findAttempt(quiz, studentId);
+    if (!attempt) {
+      if (now < quiz.startDate || now > quiz.endDate) {
+        return res.status(400).json({ success: false, message: 'This quiz is not open right now.' });
+      }
+      // Only the first open starts the clock, even if two requests race
+      await Quiz.updateOne(
+        { _id: quiz._id, 'attempts.studentId': { $ne: studentId } },
+        { $push: { attempts: { studentId, startedAt: now } } }
+      );
+      const updated = await Quiz.findById(quizId).select('attempts timeLimitSeconds endDate');
+      attempt = findAttempt(updated, studentId);
+    }
+
+    res.json({
+      success: true,
+      data: {
+        timeLimitSeconds: quiz.timeLimitSeconds,
+        startedAt: attempt.startedAt,
+        deadline: attemptDeadline(quiz, attempt)
+      },
+      serverTime: now
+    });
+  } catch (error) {
+    console.error('Error starting quiz:', error);
+    res.status(500).json({ success: false, message: 'Failed to start quiz.', error: error.message });
+  }
+}));
+
 // New route for students to submit a response to a quiz
 router.post('/:quizId/submit-response', asyncHandler(async (req, res) => {
   try {
@@ -385,8 +477,16 @@ router.post('/:quizId/submit-response', asyncHandler(async (req, res) => {
       return res.status(404).json({ success: false, message: 'Quiz not found' });
     }
 
-    // Check if the quiz is expired
-    if (quiz.isExpired) {
+    if (quiz.timeLimitSeconds) {
+      // Timed quizzes are judged by the student's own deadline, which never runs past the quiz's end
+      const attempt = findAttempt(quiz, studentId);
+      if (!attempt) {
+        return res.status(400).json({ success: false, message: 'Open the quiz to start its timer before answering.' });
+      }
+      if (Date.now() > attemptDeadline(quiz, attempt).getTime() + SUBMIT_GRACE_MS) {
+        return res.status(400).json({ success: false, message: 'Your time for this quiz ran out, so this answer could not be accepted.' });
+      }
+    } else if (quiz.isExpired) {
       return res.status(400).json({ success: false, message: 'This quiz has expired and cannot accept new responses.' });
     }
 
@@ -396,13 +496,19 @@ router.post('/:quizId/submit-response', asyncHandler(async (req, res) => {
       return res.status(400).json({ success: false, message: 'You have already responded to this quiz.' });
     }
 
+    // When the timer runs out on an empty answer, record that nothing was written
+    const hasAnswer = typeof answer === 'string' && answer.trim() !== '';
+    if (!hasAnswer && !quiz.timeLimitSeconds) {
+      return res.status(400).json({ success: false, message: 'Please provide an answer.' });
+    }
+
     // Create a new response object
     const newResponse = {
       studentId,
       studentName,
       admissionNumber,
       course,
-      answer
+      answer: hasAnswer ? answer : '(No answer written before the time ran out)'
     };
 
     quiz.responses.push(newResponse);

@@ -56,6 +56,26 @@ const quizSchema = new mongoose.Schema({
         required: true,
         min: 1
     },
+    // Seconds a student has to answer once they open the quiz; null means untimed
+    timeLimitSeconds: {
+        type: Number,
+        min: 10,
+        max: 3600,
+        default: null
+    },
+    // When each student opened a timed quiz, so their countdown survives a page reload
+    attempts: [{
+        _id: false,
+        studentId: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: 'Student',
+            required: true
+        },
+        startedAt: {
+            type: Date,
+            required: true
+        }
+    }],
     responses: [{
         studentId: {
             type: mongoose.Schema.Types.ObjectId,

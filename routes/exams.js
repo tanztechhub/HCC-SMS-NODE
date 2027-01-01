@@ -5,6 +5,28 @@ const Course = require('../models/courses');
 const asyncHandler = require('express-async-handler');
 const mongoose = require('mongoose');
 
+const QUESTION_SECONDS_RANGE = 'between 10 seconds and 60 minutes';
+const isQuestionSeconds = (seconds) => Number.isFinite(seconds) && seconds >= 10 && seconds <= 3600;
+
+// Checks the exam's timing choice. Returns { timing, questions } (with per-question times rounded)
+// or { error }. 'none' is untimed, 'all' is one time for every question, 'each' is a time per question.
+const applyTiming = (timing, questions) => {
+  const mode = timing?.mode || 'none';
+  if (mode === 'all') {
+    const seconds = Math.round(Number(timing.secondsPerQuestion));
+    if (!isQuestionSeconds(seconds)) return { error: `Time per question must be ${QUESTION_SECONDS_RANGE}` };
+    return { timing: { mode, secondsPerQuestion: seconds }, questions };
+  }
+  if (mode === 'each') {
+    const timed = questions.map((q) => ({ ...q, timeLimitSeconds: Math.round(Number(q.timeLimitSeconds)) }));
+    const missing = timed.findIndex((q) => !isQuestionSeconds(q.timeLimitSeconds));
+    if (missing >= 0) return { error: `Set a time ${QUESTION_SECONDS_RANGE} for question ${missing + 1}` };
+    return { timing: { mode }, questions: timed };
+  }
+  if (mode !== 'none') return { error: 'Invalid timing option' };
+  return { timing: { mode }, questions };
+};
+
 // Get all exams for a tutor
 router.get('/', asyncHandler(async (req, res) => {
   try {
@@ -105,7 +127,7 @@ router.get('/course/:courseId', asyncHandler(async (req, res) => {
 // Create new exam
 router.post('/', asyncHandler(async (req, res) => {
   try {
-    const { examName, courseId, description, questions, answerMode } = req.body;
+    const { examName, courseId, description, questions, answerMode, timing } = req.body;
     const tutorId = req.headers.tutorid;
     const tutorName = req.headers.name;
 
@@ -163,6 +185,17 @@ router.post('/', asyncHandler(async (req, res) => {
       });
     }
 
+    // Older clients send no timing; those exams keep the original behaviour
+    let examTiming;
+    if (timing !== undefined) {
+      const result = applyTiming(timing, questionsArray);
+      if (result.error) {
+        return res.status(400).json({ success: false, message: result.error });
+      }
+      examTiming = result.timing;
+      questionsArray = result.questions;
+    }
+
     const newExam = new Exam({
       examName,
       courseId,
@@ -172,6 +205,7 @@ router.post('/', asyncHandler(async (req, res) => {
       description: description || '',
       answerMode: answerMode || 'student',
       questions: questionsArray,
+      timing: examTiming,
       totalMarks: totalMarks,
       allowAutoMarking: false
     });
@@ -197,7 +231,7 @@ router.post('/', asyncHandler(async (req, res) => {
 router.put('/:examId', asyncHandler(async (req, res) => {
   try {
     const { examId } = req.params;
-    const { examName, description, isPublished, questions, courseId, answerMode } = req.body;
+    const { examName, description, isPublished, questions, courseId, answerMode, timing } = req.body;
     const tutorId = req.headers.tutorid;
 
     if (!mongoose.Types.ObjectId.isValid(examId)) {
@@ -252,6 +286,15 @@ router.put('/:examId', asyncHandler(async (req, res) => {
       exam.questions = normalized;
       // Recalculate total marks
       exam.totalMarks = normalized.reduce((sum, q) => sum + (q.marks || 0), 0);
+    }
+
+    if (timing !== undefined) {
+      const result = applyTiming(timing, exam.questions.map((q) => q.toObject()));
+      if (result.error) {
+        return res.status(400).json({ success: false, message: result.error });
+      }
+      exam.timing = result.timing;
+      exam.questions = result.questions;
     }
 
     await exam.save();

@@ -85,7 +85,15 @@ const questionSchema = new mongoose.Schema({
     name: String,
     marks: Number
   }],
-  
+
+  // Seconds the student gets on this question when the exam is timed per question
+  timeLimitSeconds: {
+    type: Number,
+    min: 10,
+    max: 3600,
+    default: null
+  },
+
   createdAt: {
     type: Date,
     default: Date.now
@@ -127,6 +135,20 @@ const examSchema = new mongoose.Schema({
     default: 'student'
   },
   questions: [questionSchema],
+  // Timed exams show one question at a time and move on when its time runs out.
+  // 'all' gives every question secondsPerQuestion; 'each' uses each question's timeLimitSeconds.
+  // Exams saved before this setting existed have no mode: all-multiple-choice ones run at 90s a question.
+  timing: {
+    mode: {
+      type: String,
+      enum: ['none', 'all', 'each']
+    },
+    secondsPerQuestion: {
+      type: Number,
+      min: 10,
+      max: 3600
+    }
+  },
   totalMarks: {
     type: Number,
     default: 0
