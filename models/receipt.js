@@ -17,6 +17,8 @@ const receiptSchema = new mongoose.Schema({
   // it, so a decrement can never generate more than one credit note and
   // the backfill script can safely re-run without duplicating records.
   sourceFeeUpdateId: { type: mongoose.Schema.Types.ObjectId },
+  // Payment of an extra charge (student.extraCharges), not of the course fee.
+  sourceChargeId: { type: mongoose.Schema.Types.ObjectId },
   date: { type: Date, required: true },
   name: { type: String, required: true },
   admnNumber: { type: String, required: true },

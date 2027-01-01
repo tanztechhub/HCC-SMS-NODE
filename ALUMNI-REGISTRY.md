@@ -35,6 +35,8 @@ API routes live in `routes/registry.js`, mounted at `/hcc-sms/registry`.
    - every exam has a passing score (at least half its weight; 0 counts as not entered)
    - fees are paid to within Ksh 100 of the course fee (an overpayment does not hold it back)
    - no borrowed library book is unreturned and no library fee is owed
+   - no extra charge (e.g. a breakage, added on the Student Fee screen) is unpaid; each is paid, with a
+     receipt, or waived with a reason. The graduate endpoint refuses while one is outstanding.
 
    `utils/registryStudents.js` then issues a **verified** credential (`sourceStudentId`, verified by
    "Exam results"). It re-checks after every results save (`PUT /students/:id/grades`, exam

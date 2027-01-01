@@ -23,8 +23,14 @@ const outstandingRequirements = (student) => {
   const books = student.borrowedBooks || [];
   if (books.some(book => book.returnDate == null)) reasons.push('A borrowed library book has not been returned.');
   if (books.some(book => book.accruedFee > 0)) reasons.push('Library fees are owed.');
+  for (const charge of outstandingCharges(student)) {
+    reasons.push(`Unpaid charge: ${charge.name} (Ksh ${Number(charge.amount).toLocaleString('en-KE')}).`);
+  }
   return reasons;
 };
+
+// Extra charges (breakages and the like) not yet paid or waived.
+const outstandingCharges = (student) => (student.extraCharges || []).filter(charge => charge.status === 'outstanding');
 
 const findOrCreateProfile = async (AlumniProfile, student) => {
   const email = realValue(student.email)?.toLowerCase();
@@ -148,11 +154,11 @@ const issueForAllStudents = () => {
   if (Date.now() - lastSweep < CATCH_UP_INTERVAL) return Promise.resolve(null);
   sweeping = (async () => {
     const Student = require('../models/student');
-    const students = await Student.find().select('firstName lastName gender nationalId email phoneNumber admissionNumber courseName exams courseFee upfrontFee borrowedBooks profileImage profilePicPublicId');
+    const students = await Student.find().select('firstName lastName gender nationalId email phoneNumber admissionNumber courseName exams courseFee upfrontFee borrowedBooks extraCharges profileImage profilePicPublicId');
     for (const student of students) await issueStudentCertificate(student);
     lastSweep = Date.now();
   })().finally(() => { sweeping = null; });
   return sweeping;
 };
 
-module.exports = { issueForAllStudents, issueStudentCertificate, outstandingRequirements, refreshStudentCertificate, studentPassed };
+module.exports = { issueForAllStudents, issueStudentCertificate, outstandingCharges, outstandingRequirements, refreshStudentCertificate, studentPassed };

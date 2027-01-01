@@ -47,6 +47,24 @@ const feeUpdateSchema = new mongoose.Schema({
 });
 
 
+// A one-off charge on top of the course fee (e.g. a breakage), named by the admin. It must
+// be paid or waived before the student can graduate or receive their certificate.
+const extraChargeSchema = new mongoose.Schema({
+  name: { type: String, required: true, trim: true },
+  amount: { type: Number, required: true, min: 1 },
+  note: { type: String, trim: true },
+  chargedAt: { type: Date, default: Date.now },
+  chargedBy: { type: String },
+  status: { type: String, enum: ["outstanding", "paid", "waived"], default: "outstanding" },
+  clearedAt: { type: Date },
+  clearedBy: { type: String },
+  // Paid: how, and the receipt it produced. Waived: why.
+  paymentMethod: { type: String, enum: ["M-PESA", "BANK", "CHEQUE", "CASH", "OTHER"] },
+  transactionCode: { type: String },
+  receiptId: { type: mongoose.Schema.Types.ObjectId },
+  waiverReason: { type: String, trim: true }
+});
+
 const studentSchema = new mongoose.Schema({
   recordOrigin: { type: String, enum: ["admission", "masterlist"], default: "admission" },
   importSource: { type: mongoose.Schema.Types.Mixed },
@@ -57,6 +75,7 @@ const studentSchema = new mongoose.Schema({
   admissionDate: { type: Date, required: false },
   upfrontFee: { type: Number, default: 0 },
   feeUpdates: [feeUpdateSchema],
+  extraCharges: [extraChargeSchema],
   firstName: { type: String, required: true },
   lastName: { type: String, required: true },
   allotment: { type: String, required: false },

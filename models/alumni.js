@@ -39,6 +39,12 @@ const AlumniSchema = new mongoose.Schema({
   // Kept from the student record at graduation (registry profile and certificates).
   profileImage: String,
   profilePicPublicId: String,
+  // Extra charges from their time as a student (all paid or waived by graduation), for the record.
+  extraCharges: [{
+    name: String, amount: Number, note: String, chargedAt: Date, chargedBy: String,
+    status: String, clearedAt: Date, clearedBy: String, paymentMethod: String,
+    transactionCode: String, receiptId: mongoose.Schema.Types.ObjectId, waiverReason: String
+  }],
 }, { timestamps: true });
 
 module.exports = hccSmsModel('Alumni', AlumniSchema);

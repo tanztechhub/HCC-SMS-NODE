@@ -1,6 +1,7 @@
 const express = require('express');
 const asyncHandler = require('express-async-handler');
 const bcrypt = require('bcrypt');
+const mongoose = require('mongoose');
 const router = express.Router();
 const { getHccSmsDB } = require('../config/db');
 const Student = require('../models/student');
@@ -1053,6 +1054,84 @@ router.put('/:id/fee', asyncHandler(async (req, res) => {
   }
 }));
 
+// ---- Extra charges: one-off charges on top of the course fee (e.g. a breakage). ----
+// Admins add them, then clear each by recording its payment (which issues a receipt) or
+// waiving it. An outstanding charge holds back graduation and the certificate.
+const requireAdmin = [protect, (req, res, next) => (req.user?.role === 'admin'
+  ? next() : res.status(403).json({ success: false, message: 'Only admins can manage student charges.' }))];
+const CHARGE_PAYMENT_METHODS = ['M-PESA', 'BANK', 'CHEQUE', 'CASH', 'OTHER'];
+const trimmed = (value, max) => (typeof value === 'string' ? value.trim().slice(0, max) : '');
+
+// Finds the student and one of their outstanding charges, or answers with why not.
+const findOutstandingCharge = async (req, res) => {
+  const student = mongoose.isValidObjectId(req.params.id) ? await Student.findById(req.params.id) : null;
+  if (!student) { res.status(404).json({ success: false, message: 'Student not found' }); return {}; }
+  const charge = student.extraCharges.id(req.params.chargeId);
+  if (!charge) { res.status(404).json({ success: false, message: 'Charge not found' }); return {}; }
+  if (charge.status !== 'outstanding') { res.status(400).json({ success: false, message: `This charge is already ${charge.status}.` }); return {}; }
+  return { student, charge };
+};
+
+router.post('/:id/charges', requireAdmin, asyncHandler(async (req, res) => {
+  const student = mongoose.isValidObjectId(req.params.id) ? await Student.findById(req.params.id) : null;
+  if (!student) return res.status(404).json({ success: false, message: 'Student not found' });
+  const name = trimmed(req.body.name, 120);
+  const amount = Number(req.body.amount);
+  if (!name) return res.status(400).json({ success: false, message: 'Give the charge a name, e.g. "Broken glass".' });
+  if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ success: false, message: 'Enter a charge amount above zero.' });
+  student.extraCharges.push({
+    name, amount, note: trimmed(req.body.note, 300) || undefined,
+    chargedAt: new Date(), chargedBy: trimmed(req.body.processedBy, 80) || 'admin'
+  });
+  await student.save();
+  await refreshCertificate(student);
+  res.status(201).json({ success: true, message: `Charge "${name}" added.`, data: student });
+}));
+
+router.post('/:id/charges/:chargeId/pay', requireAdmin, asyncHandler(async (req, res) => {
+  const { student, charge } = await findOutstandingCharge(req, res);
+  if (!charge) return;
+  const paymentMethod = CHARGE_PAYMENT_METHODS.includes(req.body.paymentMethod) ? req.body.paymentMethod : 'OTHER';
+  const transactionCode = trimmed(req.body.transactionCode, 60);
+  if (['M-PESA', 'BANK', 'CHEQUE'].includes(paymentMethod) && !transactionCode) {
+    return res.status(400).json({ success: false, message: 'Transaction code is required for this payment method' });
+  }
+  const processedBy = trimmed(req.body.processedBy, 80) || 'admin';
+  const owedAfter = Math.max(0, (student.courseFee || 0) - (student.upfrontFee || 0))
+    + student.extraCharges.filter(item => item.status === 'outstanding' && !item._id.equals(charge._id)).reduce((sum, item) => sum + item.amount, 0);
+  const receipt = await Receipt.create({
+    receiptNumber: generateReceiptNumber(),
+    documentType: 'RECEIPT',
+    sourceChargeId: charge._id,
+    date: new Date(),
+    name: `${student.firstName} ${student.lastName}`,
+    admnNumber: student.admissionNumber,
+    courseEnrolled: student.courseName,
+    nationalIdNumber: student.nationalId || '-',
+    totalAmountDue: charge.amount,
+    totalAmountRemaining: owedAfter,
+    paymentMethod,
+    transactionCode: transactionCode || undefined,
+    processedBy,
+    note: `Extra charge: ${charge.name}${charge.note ? ` (${charge.note})` : ''}`
+  });
+  charge.set({ status: 'paid', clearedAt: new Date(), clearedBy: processedBy, paymentMethod, transactionCode: transactionCode || undefined, receiptId: receipt._id });
+  await student.save();
+  await refreshCertificate(student);
+  res.json({ success: true, message: `Charge "${charge.name}" paid.`, data: student, receipt });
+}));
+
+router.post('/:id/charges/:chargeId/waive', requireAdmin, asyncHandler(async (req, res) => {
+  const { student, charge } = await findOutstandingCharge(req, res);
+  if (!charge) return;
+  const reason = trimmed(req.body.reason, 300);
+  if (!reason) return res.status(400).json({ success: false, message: 'Give a reason for waiving this charge.' });
+  charge.set({ status: 'waived', clearedAt: new Date(), clearedBy: trimmed(req.body.processedBy, 80) || 'admin', waiverReason: reason });
+  await student.save();
+  await refreshCertificate(student);
+  res.json({ success: true, message: `Charge "${charge.name}" waived.`, data: student });
+}));
+
 // Cancel student admission
 router.post('/:id/cancel-admission', asyncHandler(async (req, res) => {
   const session = await getHccSmsDB().startSession();
@@ -1282,6 +1361,18 @@ router.post('/:studentId/graduate', asyncHandler(async (req, res) => {
       return res.status(404).json({ success: false, message: "Student not found" });
     }
 
+    // Extra charges must be paid or waived first (the graduation screen checks fees and
+    // results; this is enforced here too so it cannot be skipped).
+    const unpaidCharges = (student.extraCharges || []).filter(charge => charge.status === 'outstanding');
+    if (unpaidCharges.length) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(400).json({
+        success: false,
+        message: `Clear this student's extra charges before graduating them: ${unpaidCharges.map(charge => `${charge.name} (Ksh ${charge.amount.toLocaleString('en-KE')})`).join(', ')}.`
+      });
+    }
+
     // Find and update the current tutor (to deduct 1 from their student count)
     const studentTutor = await Tutor.findById(student.tutorId).session(session);
     if (studentTutor) {
@@ -1343,7 +1434,8 @@ router.post('/:studentId/graduate', asyncHandler(async (req, res) => {
       isCertificateReady: student.isCertificateReady,
       tutorName: student.tutorName,
       profileImage: student.profileImage,
-      profilePicPublicId: student.profilePicPublicId
+      profilePicPublicId: student.profilePicPublicId,
+      extraCharges: student.extraCharges
     };
 
     // Create new alumni record
