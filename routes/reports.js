@@ -94,6 +94,9 @@ router.get('/', asyncHandler(async (req, res) => {
   const receiptsTotal = periodReceiptsOnly.reduce((sum, r) => sum + (r.totalAmountDue || 0), 0);
   const creditNotesTotal = periodCreditNotes.reduce((sum, r) => sum + (r.totalAmountDue || 0), 0);
   const collectedInPeriod = receiptsTotal - creditNotesTotal;
+  // Receipts for extra charges (breakages etc.) carry sourceChargeId; the rest are course fees.
+  const chargesCollectedInPeriod = periodReceiptsOnly.filter(r => r.sourceChargeId).reduce((sum, r) => sum + (r.totalAmountDue || 0), 0);
+  const feesCollectedInPeriod = collectedInPeriod - chargesCollectedInPeriod;
 
   // Every receipt AND credit note in the period, mapped individually — shown
   // in both monthly and yearly reports (unlike the per-student mapping
@@ -111,6 +114,8 @@ router.get('/', asyncHandler(async (req, res) => {
     amount: r.totalAmountDue,
     paymentMethod: r.paymentMethod,
     transactionCode: r.transactionCode,
+    isCharge: Boolean(r.sourceChargeId),
+    note: r.sourceChargeId ? r.note : undefined,
   }));
 
   // A credit note still counts as a "record" for the alumni-inclusion
@@ -125,6 +130,33 @@ router.get('/', asyncHandler(async (req, res) => {
   const totalCollected = students.reduce((sum, s) => sum + (s.upfrontFee || 0), 0)
     + alumniInPeriod.reduce((sum, a) => sum + (a.upfrontFee || 0), 0);
   const totalPending = Math.max(0, totalFee - totalCollected);
+
+  // ---- Extra charges (breakages and the like, on top of the course fee) ----
+  // Outstanding is a current snapshot (only active students can owe: graduation requires
+  // every charge cleared). Raised, paid and waived are counted by their dates in [from, to].
+  const inPeriod = (date) => date && new Date(date) >= fromDate && new Date(date) <= toDate;
+  const chargeRows = [
+    ...students.flatMap(s => (s.extraCharges || []).map(c => ({ c, person: s, alumnus: false }))),
+    ...alumni.flatMap(a => (a.extraCharges || []).map(c => ({ c, person: a, alumnus: true })))
+  ];
+  const chargeTally = (rows) => ({ total: rows.reduce((sum, { c }) => sum + (c.amount || 0), 0), count: rows.length });
+  const outstandingRows = chargeRows.filter(({ c }) => c.status === 'outstanding');
+  const charges = {
+    outstanding: { ...chargeTally(outstandingRows), students: new Set(outstandingRows.map(({ person }) => String(person._id))).size },
+    raisedInPeriod: chargeTally(chargeRows.filter(({ c }) => inPeriod(c.chargedAt))),
+    paidInPeriod: chargeTally(chargeRows.filter(({ c }) => c.status === 'paid' && inPeriod(c.clearedAt))),
+    waivedInPeriod: chargeTally(chargeRows.filter(({ c }) => c.status === 'waived' && inPeriod(c.clearedAt))),
+    // Every outstanding charge, plus any raised or cleared in the period.
+    details: chargeRows
+      .filter(({ c }) => c.status === 'outstanding' || inPeriod(c.chargedAt) || inPeriod(c.clearedAt))
+      .map(({ c, person, alumnus }) => ({
+        id: c._id, name: c.name, amount: c.amount, note: c.note, status: c.status,
+        chargedAt: c.chargedAt, chargedBy: c.chargedBy, clearedAt: c.clearedAt, clearedBy: c.clearedBy,
+        paymentMethod: c.paymentMethod, transactionCode: c.transactionCode, waiverReason: c.waiverReason,
+        student: `${person.firstName} ${person.lastName}`, admissionNumber: person.admissionNumber, alumnus
+      }))
+      .sort((a, b) => new Date(b.clearedAt || b.chargedAt || 0) - new Date(a.clearedAt || a.chargedAt || 0)),
+  };
 
   // ---- Expenses: salaries + bonuses (tutors and staff) ----
   const staffMembers = await Staff.find({});
@@ -167,6 +199,9 @@ router.get('/', asyncHandler(async (req, res) => {
       totalCollected,
       totalPending,
       collectedInPeriod,
+      feesCollectedInPeriod,
+      chargesCollectedInPeriod,
+      chargesOutstanding: charges.outstanding.total,
       receiptsTotal,
       creditNotesTotal,
       receiptCount: periodReceiptsOnly.length,
@@ -183,19 +218,22 @@ router.get('/', asyncHandler(async (req, res) => {
     invoices: { total: invoicesTotal, count: periodInvoices.length },
     net,
     receiptLedger,
+    charges,
   };
 
   // ---- Students & Alumni: full fee-status mapping with payment history ----
   // The client wants every student AND every alumnus individually mapped,
   // even on a yearly report — explicitly accepted as a slower query in
   // exchange for completeness, so this is never gated behind a range check.
+  // Pending covers a course balance or any unpaid extra charge (an overpaid course fee does
+  // not cover a charge); conflict is an overpayment with nothing else owed.
   const groupByBalance = (entries) => {
     const complete = [];
     const pending = [];
     const conflict = [];
     entries.forEach(entry => {
-      if (entry.balance === 0) complete.push(entry);
-      else if (entry.balance > 0) pending.push(entry);
+      if (entry.balance > 0 || entry.chargesOwed > 0) pending.push(entry);
+      else if (entry.balance === 0) complete.push(entry);
       else conflict.push(entry);
     });
     return {
@@ -208,6 +246,7 @@ router.get('/', asyncHandler(async (req, res) => {
 
   const studentEntries = students.map(s => {
     const balance = (s.courseFee || 0) - (s.upfrontFee || 0);
+    const chargesOwed = (s.extraCharges || []).filter(c => c.status === 'outstanding').reduce((sum, c) => sum + c.amount, 0);
     return {
       id: s._id,
       name: `${s.firstName} ${s.lastName}`,
@@ -216,6 +255,9 @@ router.get('/', asyncHandler(async (req, res) => {
       courseFee: s.courseFee || 0,
       upfrontFee: s.upfrontFee || 0,
       balance,
+      chargesOwed,
+      owed: Math.max(0, balance) + chargesOwed,
+      extraCharges: s.extraCharges || [],
       feeUpdates: [...(s.feeUpdates || [])].sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0)),
     };
   });
@@ -238,6 +280,8 @@ router.get('/', asyncHandler(async (req, res) => {
       amount: r.totalAmountDue,
       paymentMethod: r.paymentMethod,
       transactionCode: r.transactionCode,
+      isCharge: Boolean(r.sourceChargeId),
+      note: r.sourceChargeId ? r.note : undefined,
     });
     alumniReceiptsByAdmn.set(r.admnNumber, list);
   });
@@ -252,6 +296,9 @@ router.get('/', asyncHandler(async (req, res) => {
       courseFee: a.courseFee || 0,
       upfrontFee: a.upfrontFee || 0,
       balance,
+      chargesOwed: 0,
+      owed: Math.max(0, balance),
+      extraCharges: a.extraCharges || [],
       graduationDate: a.graduationDate,
       paymentHistory: alumniReceiptsByAdmn.get(a.admissionNumber) || [],
     };
