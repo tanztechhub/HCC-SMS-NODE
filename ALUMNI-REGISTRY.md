@@ -83,6 +83,26 @@ alongside it). Demo resets add the sample design as the default when demo mode h
   by hand. The sync groups each person's alumni records into one profile and can be re-run
   safely. Qualifications added by hand on a profile still start as awaiting verification.
 
+### One person, several courses
+
+Each course is its own credential, and one person's credentials share one profile. A course record
+(graduation or a passed student) joins an existing profile when any of these match, checked in
+order (`findProfileFor` and `groupPeople` in `utils/registry.js`):
+
+1. The same alumni record or admission number
+2. The same email, if the names share a part
+3. The same full name and phone, or the same full name and date of birth (give or take a day)
+4. The same national ID, if the names share at least one part (guards against a mistyped ID)
+5. The same phone, if the names share at least two parts. Relatives who share a parent's
+   phone usually share only the surname, so they stay separate.
+
+For cases no rule catches, an admin opens the profile and uses **Merge a duplicate**. It lists likely
+duplicates (same national ID, email or phone, or a similar name) and has a search box.
+Merging (`POST /admin/profiles/:id/merge`) moves the other profile's qualifications, admission
+numbers and school records across, fills empty details from it, and deletes it. Credential IDs
+don't change, so issued certificates keep verifying. If only the duplicate has an activated account,
+that sign-in and its email move across. If both have one, the merge is refused: merge the other way instead.
+
 The admin **Alumni** page (`/admin-dashboard/alumni`) is the registry admin. It replaced the
 old Alumni list, and each profile shows the school records behind it (fees, exam scores,
 tutor, masterlist details). The `alumnis` collection is still the school's record, used by

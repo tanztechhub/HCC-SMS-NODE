@@ -13,7 +13,7 @@ const Admin = require('../models/admin');
 const Course = require('../models/courses');
 const CertificateTemplate = require('../models/certificateTemplate');
 const {
-  KENYA_COUNTIES, emailConfigured, escapeRegex, hashCode, newClaimCode, newCredentialId, newProfileNumber,
+  KENYA_COUNTIES, emailConfigured, escapeRegex, findDuplicateProfiles, hashCode, mergeProfiles, newClaimCode, newCredentialId, newProfileNumber,
   ownProfile, publicCredential, publicProfile, publicSiteUrl, rateLimit, sendClaimCodeEmail
 } = require('../utils/registry');
 const { DEMO_PASSWORD, seedDemoRegistry } = require('../utils/registryDemoSeed');
@@ -531,6 +531,46 @@ router.put('/admin/profiles/:id', requireAdmin, asyncHandler(async (req, res) =>
   applyContactAndCareer(profile, req.body);
   await profile.save();
   res.json({ success: true, message: 'Alumni profile updated.', data: adminProfile(profile) });
+}));
+
+// Likely duplicates of this person (same ID, email or phone, or a similar name), for merging.
+router.get('/admin/profiles/:id/duplicates', requireAdmin, asyncHandler(async (req, res) => {
+  const profile = isObjectId(req.params.id) ? await AlumniProfile.findById(req.params.id) : null;
+  if (!profile) return fail(res, 404, 'Alumni profile not found.');
+  const matches = await findDuplicateProfiles(AlumniProfile, profile);
+  const credentials = await Credential.find({ profile: { $in: matches.map(match => match.profile._id) } }).select('profile qualification credentialId status').lean();
+  res.json({
+    success: true,
+    data: matches.map(({ profile: match, reasons }) => ({
+      _id: match._id, profileNumber: match.profileNumber, firstName: match.firstName, lastName: match.lastName,
+      email: match.email, phoneNumber: match.phoneNumber, nationalId: match.nationalId, admissionNumbers: match.admissionNumbers,
+      enrolled: match.enrolled, claimed: Boolean(match.account?.claimedAt), reasons,
+      credentials: credentials.filter(credential => String(credential.profile) === String(match._id))
+        .map(({ qualification, credentialId, status }) => ({ qualification, credentialId, status }))
+    }))
+  });
+}));
+
+// Moves another profile's qualifications and records into this one and deletes it.
+router.post('/admin/profiles/:id/merge', requireAdmin, asyncHandler(async (req, res) => {
+  const [keep, drop] = await Promise.all([req.params.id, req.body.fromId].map(id => (isObjectId(id) ? AlumniProfile.findById(id) : null)));
+  if (!keep || !drop) return fail(res, 404, 'Alumni profile not found.');
+  if (keep.account?.passwordHash && drop.account?.passwordHash) {
+    return fail(res, 400, `Both profiles have an activated account. Merge into ${drop.firstName} ${drop.lastName} (${drop.profileNumber}) instead if that is the sign-in they use; this profile's sign-in would be removed.`);
+  }
+  const name = `${drop.firstName} ${drop.lastName} (${drop.profileNumber})`;
+  let result;
+  try {
+    result = await mergeProfiles({ AlumniProfile, Credential, keep, drop });
+  } catch (error) {
+    return fail(res, 400, error.message);
+  }
+  console.log(`[registry] ${await adminName(req)} merged ${name} into ${keep.profileNumber} (${result.moved} qualifications)`);
+  res.json({
+    success: true,
+    message: `Merged ${name} into this profile: ${result.moved} qualification${result.moved === 1 ? '' : 's'} moved.${result.droppedEmail ? ` Their other email (${result.droppedEmail}) was not kept.` : ''}`,
+    data: adminProfile(keep)
+  });
 }));
 
 router.delete('/admin/profiles/:id', requireAdmin, asyncHandler(async (req, res) => {

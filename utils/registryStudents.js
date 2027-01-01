@@ -1,5 +1,5 @@
 const { getRegistryMode } = require('../config/db');
-const { newCredentialId, newProfileNumber, qualificationName, realValue } = require('./registry');
+const { findProfileFor, nameParts, newCredentialId, newProfileNumber, qualificationName, realValue } = require('./registry');
 
 // A student earns their certificate as soon as every exam has a passing result
 // (at least half its weight; a score of 0 counts as not yet entered, as on the
@@ -13,10 +13,11 @@ const studentPassed = (student) => Array.isArray(student.exams) && student.exams
 
 const findOrCreateProfile = async (AlumniProfile, student) => {
   const email = realValue(student.email)?.toLowerCase();
-  let profile = await AlumniProfile.findOne({ $or: [
-    { admissionNumbers: student.admissionNumber },
-    ...(email ? [{ email }] : [])
-  ] });
+  // A returning alumnus taking another course joins their existing profile.
+  let profile = await findProfileFor(AlumniProfile, {
+    admissionNumbers: [student.admissionNumber], email,
+    nationalId: student.nationalId, phone: student.phoneNumber, names: nameParts(student)
+  });
   if (!profile) {
     profile = new AlumniProfile({
       profileNumber: await newProfileNumber(AlumniProfile),

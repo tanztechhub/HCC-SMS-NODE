@@ -195,14 +195,34 @@ const birthDay = (value) => {
   return Number.isNaN(time) ? null : Math.round(time / 86400000);
 };
 
+// Last nine digits, so 0712..., +254712... and 254712... compare equal.
+const phoneKey = (value) => {
+  const digits = realValue(value)?.replace(/\D/g, '').slice(-9);
+  return digits?.length === 9 ? digits : null;
+};
+// National ID or passport number without spaces or dashes; too short to be real is ignored.
+const idKey = (value) => {
+  const text = realValue(value)?.replace(/[\s-]/g, '').toUpperCase();
+  return text && text.length >= 6 ? text : null;
+};
+const sharedParts = (a, b) => [...a].filter(part => b.has(part)).length;
+// The same national ID is the same person if the names agree at all (guards against a
+// mistyped ID). A shared phone needs two name parts in common: relatives who share a
+// parent's phone usually share only the surname.
+const ID_NAME_PARTS = 1;
+const PHONE_NAME_PARTS = 2;
+
 // Groups course records into people. Same email counts only when the names share a
 // part (guards against shared family or office addresses); otherwise same full name
-// plus the same phone or date of birth.
+// plus the same phone or date of birth, the same national ID, or the same phone with
+// a similar name (e.g. "Ian Kinoti" and "Ian Kinoti Mbuvi").
 const groupPeople = (records) => {
   const people = [];
   const byEmail = new Map();
   const byNamePhone = new Map();
   const byNameBirth = new Map();
+  const byId = new Map();
+  const byPhone = new Map();
   const sorted = [...records].sort((a, b) => (examDateFor(a)?.getTime() || 0) - (examDateFor(b)?.getTime() || 0));
   for (const record of sorted) {
     const email = realValue(record.email)?.toLowerCase();
@@ -221,6 +241,16 @@ const groupPeople = (records) => {
         if (person) break;
       }
     }
+    const parts = nameParts(record);
+    const id = idKey(record.nationalId);
+    if (!person && id) {
+      const match = byId.get(id);
+      if (match && sharedParts(parts, match.nameParts) >= ID_NAME_PARTS) person = match;
+    }
+    const phoneDigitsKey = phoneKey(record.phoneNumber);
+    if (!person && phoneDigitsKey) {
+      person = (byPhone.get(phoneDigitsKey) || []).find(match => sharedParts(parts, match.nameParts) >= PHONE_NAME_PARTS) || null;
+    }
     if (!person) {
       person = { records: [], email: null, phone: null, nameParts: new Set() };
       people.push(person);
@@ -231,8 +261,106 @@ const groupPeople = (records) => {
     if (phone) person.phone = phone;
     if (namePhone) byNamePhone.set(namePhone, person);
     if (born !== null) byNameBirth.set(`${nameKey(record)}|${born}`, person);
+    if (id && !byId.has(id)) byId.set(id, person);
+    if (phoneDigitsKey) {
+      const sharing = byPhone.get(phoneDigitsKey) || [];
+      if (!sharing.includes(person)) byPhone.set(phoneDigitsKey, [...sharing, person]);
+    }
   }
   return people;
+};
+
+// Finds the registry profile a person's records belong to: by the records themselves or an
+// admission number, then email, then national ID, then phone with a similar name (same rules
+// as groupPeople). names is a Set of lower-case name parts.
+const findProfileFor = async (AlumniProfile, { sourceIds = [], admissionNumbers = [], email, nationalId, phone, names }) => {
+  const direct = sourceIds.length || admissionNumbers.length
+    ? await AlumniProfile.findOne({ $or: [{ sourceAlumniIds: { $in: sourceIds } }, { admissionNumbers: { $in: admissionNumbers } }] })
+    : null;
+  if (direct) return direct;
+  if (email) {
+    const byEmail = await AlumniProfile.findOne({ email });
+    if (byEmail) return byEmail;
+  }
+  const profileParts = (profile) => nameParts(profile);
+  const id = idKey(nationalId);
+  if (id) {
+    const candidates = await AlumniProfile.find({ nationalId: { $in: [...new Set([id, realValue(nationalId)])] } });
+    const match = candidates.find(profile => sharedParts(names, profileParts(profile)) >= ID_NAME_PARTS);
+    if (match) return match;
+  }
+  const digits = phoneKey(phone);
+  if (digits) {
+    // Matches the last nine digits whatever the stored format (spaces, +254, leading 0).
+    const pattern = new RegExp(`${digits.split('').join('\\D*')}\\D*$`);
+    const candidates = await AlumniProfile.find({ phoneNumber: pattern });
+    const match = candidates.find(profile => sharedParts(names, profileParts(profile)) >= PHONE_NAME_PARTS);
+    if (match) return match;
+  }
+  return null;
+};
+
+// Possible duplicates of a profile, for the admin "Merge a duplicate" list: the same national
+// ID, email or phone, or two name parts in common. Each comes with the reasons it matched.
+const findDuplicateProfiles = async (AlumniProfile, profile, limit = 10) => {
+  const parts = [...nameParts(profile)].filter(part => part.length > 2);
+  const id = idKey(profile.nationalId);
+  const digits = phoneKey(profile.phoneNumber);
+  const email = realValue(profile.email)?.toLowerCase();
+  const or = [
+    ...(id ? [{ nationalId: { $in: [...new Set([id, realValue(profile.nationalId)])] } }] : []),
+    ...(email ? [{ email }] : []),
+    ...(digits ? [{ phoneNumber: new RegExp(`${digits.split('').join('\\D*')}\\D*$`) }] : []),
+    ...parts.flatMap(part => {
+      const pattern = new RegExp(`(^|\\s)${escapeRegex(part)}(\\s|$)`, 'i');
+      return [{ firstName: pattern }, { lastName: pattern }];
+    })
+  ];
+  if (!or.length) return [];
+  const candidates = await AlumniProfile.find({ _id: { $ne: profile._id }, isDemo: profile.isDemo ? true : { $ne: true }, $or: or }).limit(300);
+  const own = nameParts(profile);
+  return candidates.map(candidate => {
+    const common = sharedParts(own, nameParts(candidate));
+    const reasons = [];
+    if (id && idKey(candidate.nationalId) === id) reasons.push('Same national ID');
+    if (email && candidate.email === email) reasons.push('Same email');
+    if (digits && phoneKey(candidate.phoneNumber) === digits) reasons.push('Same phone');
+    if (common >= 2) reasons.push(common === own.size && common === nameParts(candidate).size ? 'Same name' : 'Similar name');
+    // A shared surname alone is not a reason, but shared name parts rank the matches.
+    const score = reasons.length * 10 + common;
+    return { profile: candidate, reasons, score };
+  })
+    .filter(item => item.reasons.length)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
+};
+
+// Merges a duplicate profile into another: its qualifications, admission numbers and school
+// records move across, empty details are filled from it, and the duplicate is deleted.
+// Credential IDs do not change, so issued certificates keep verifying. The kept profile keeps
+// its own sign-in; the duplicate's is carried over only when the kept one has none.
+const mergeProfiles = async ({ AlumniProfile, Credential, keep, drop }) => {
+  if (String(keep._id) === String(drop._id)) throw new Error('Choose a different profile to merge.');
+  if (Boolean(keep.isDemo) !== Boolean(drop.isDemo)) throw new Error('Demo and real profiles cannot be merged.');
+  const emails = [keep.email, drop.email];
+  for (const value of drop.admissionNumbers || []) if (!keep.admissionNumbers.includes(value)) keep.admissionNumbers.push(value);
+  for (const value of drop.sourceAlumniIds || []) if (!keep.sourceAlumniIds.some(id => String(id) === String(value))) keep.sourceAlumniIds.push(value);
+  for (const field of ['gender', 'nationalId', 'phoneNumber', 'about']) if (!realValue(keep[field]) && realValue(drop[field])) keep[field] = drop[field];
+  if (!keep.email && drop.email) keep.email = drop.email;
+  if (!keep.photo?.url && drop.photo?.url) keep.photo = drop.photo;
+  if (!keep.location?.town && !keep.location?.county && (drop.location?.town || drop.location?.county)) keep.location = drop.location;
+  if (!keep.employment?.employer && drop.employment?.employer) keep.employment = drop.employment;
+  if (!keep.account?.passwordHash && drop.account?.passwordHash) {
+    keep.account = drop.account;
+    // They sign in with this email, so it comes along with the account.
+    if (drop.email) keep.email = drop.email;
+  }
+  // Graduated under either record: the person is an alumnus.
+  keep.enrolled = Boolean(keep.enrolled && drop.enrolled);
+  const moved = await Credential.updateMany({ profile: drop._id }, { $set: { profile: keep._id } });
+  await AlumniProfile.deleteOne({ _id: drop._id });
+  await keep.save();
+  return { moved: moved.modifiedCount, droppedEmail: emails.find(email => email && email !== keep.email) || null };
 };
 
 // Builds registry profiles from the school's alumni records: one profile per person,
@@ -258,12 +386,11 @@ const syncFromAlumni = async ({ Alumni, AlumniProfile, Credential, dryRun = fals
 
     const ids = person.records.map(record => record._id);
     const admissionNumbers = person.records.map(record => record.admissionNumber).filter(Boolean);
-    let profile = await AlumniProfile.findOne({ $or: [
-      { sourceAlumniIds: { $in: ids } },
-      { admissionNumbers: { $in: admissionNumbers } },
-      ...(person.email ? [{ email: person.email }] : [])
-    ] });
     const latest = person.records[person.records.length - 1];
+    let profile = await findProfileFor(AlumniProfile, {
+      sourceIds: ids, admissionNumbers, email: person.email, phone: person.phone, names: person.nameParts,
+      nationalId: [...person.records].reverse().map(record => realValue(record.nationalId)).find(Boolean)
+    });
     if (!profile) {
       const employer = realValue(latest.importSource?.company);
       profile = new AlumniProfile({
@@ -334,7 +461,11 @@ module.exports = {
   KENYA_COUNTIES,
   emailConfigured,
   escapeRegex,
+  findDuplicateProfiles,
+  findProfileFor,
   hashCode,
+  mergeProfiles,
+  nameParts,
   newClaimCode,
   newCredentialId,
   newProfileNumber,
